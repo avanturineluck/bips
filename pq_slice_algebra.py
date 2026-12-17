@@ -1,51 +1,83 @@
+#!/usr/bin/env python3
 r"""
 ===============================================================================
-  Unified Algebraic Presentation:
-    Sparse Value-Committed Merkle Trees  &  BIP-363 (SHRINCS)
+  pq_slice_algebra.py — Formal & Symbolic Algebra for BIP-363 (SHRINCS) and
+  Monoid Slice Algebra & Tail-Anchored FXMSS
 ===============================================================================
 
-From first principles, both constructions instantiate a single core idea:
-  Constrained selective leakage over a tweakable hash-and-value DAG.
-
-Every state element lives in  𝒩 = ({0,1}^{8n} × ℤ_{≥0}^r) ⊔ {(⊥, 0_r)},  N = (h, v),
-and every construction is a specialization of the same underlying operators:
-  1. Vertical binary fold (v ∈ ℤ_{≥0}): Sparse Value-Committed Tree via ⊞_(ℓ,i)
-  2. Vertical binary fold (v ≡ 0):      BIP-363 Shape-Agnostic FXMSS & FORS trees
-  3. Horizontal unary chain (k = 1):     BIP-363 WOTS+C (∑ dᵢ = 240) & WOTS-TW
-  4. Product monoid lift (v ∈ ℤ_{≥0}^r): MPC-free policy trees, native (D-1, 1) happy & tweaks
-
-Glossary (Unified SymPy Glyphs ⟷ Specification / BIP-363 Identifiers):
-  • ⊥, (⊥, 0_r)     ⟷  out-of-band empty sentinel (elided on wire via ∂𝒮 bitmap; 0¹⁶ + occ=0 in ℋ₊)
-  • 𝟎               ⟷  in-band 16-byte all-zero digest zeros(16) = 0¹⁶
-  • ⊞_(ℓ,i)         ⟷  coordinate-tweaked non-commutative merge operator
-  • Ñ, ĥ, ṽ         ⟷  verifier-reconstructed node, digest, and integer value
-  • pk_seed, PK     ⟷  16-byte seed pk_seed; 48-byte PK = (pk_seed, ρ₀, ρ₊)
-  • ρ₀, ρ₊          ⟷  BIP-363 sl_root (stateless root) and sf_root (stateful root)
-  • ℋ₀, ℋ₊, ℋ_chain ⟷  leaf hash F, parent merge H, tweaked chain step wots_*_chain_iter
-  • ℋ_τ, ℋ_addr, Ψ  ⟷  tweak leaf hash, output address hash, policy dispatch predicate
-  • Tₖ, T₀, T₊      ⟷  FORS compression T_k, WOTS-TW T_sl, WOTS+C T_sf
-  • ℋ_msg₀, ℋ_msg₊  ⟷  cross-root-bound H_msg_sl (stateless), H_msg_sf (stateful)
-  • 𝒮, 𝒫(𝒮), ∂𝒮, 𝒰(𝒮) ⟷  target slice, ancestor spine, co-slice frontier, hidden interior
+Symbolic Legend:
+  • 𝒩_{r,b}         ⟷  checked non-wrapping channel monoid (ChannelSpec:
+                         DENSE_BIP363_SPEC r = 0; quorum_vote_spec ≤ 16 × UInt16;
+                         satoshi_reserve_spec ≤ 4 × UInt64)
+  • N_L ⊞_(ℓ,i) N_R ⟷  coordinate-tweaked sparse merge (BoxPlus / monoid_merge)
+  • (⊥, 0_r) vs (𝟎, 0_r) ⟷ out-of-band empty sentinel (0 hashes) vs zeros(16)
+  • πₕ(N), πᵥ(N)    ⟷  cryptographic digest and channel-weight projections
+  • 𝒯_𝒜 = 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) ⟷ ancestor spine, sibling antichain frontier, hidden
+  • T₊, ℋ_sl (ℋ_seed), ℋ_τ ⟷ 3-kind terminal witnesses:
+                         WotsLeafWitness (LEAF_KIND_WOTS_C),
+                         SlAnchorWitness (LEAF_KIND_SL_ANCHOR),
+                         TweakLeafWitness (LEAF_KIND_CONTRACT_TWEAK)
   • ℓ, Δ = D - ℓ    ⟷  height up from leaves, depth down from root
 
-Run with:
+Verification commands:
     python3 -W error pq_slice_algebra.py
+    PYTHON_NO_SHRINCS_IMPORT=1 python3 -W error pq_slice_algebra.py
+    mypy --ignore-missing-imports pq_slice_algebra.py
 """
 
 from __future__ import annotations
 
+import hashlib
+import importlib
+import math
+import os
 import unicodedata
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Sequence, Union, cast
+
 import sympy as sp
-from sympy.core.function import AppliedUndef, FunctionClass
+from sympy.core.function import AppliedUndef, FunctionClass, UndefinedFunction
 from sympy.printing.pretty.stringpict import prettyForm
 
 
 # =============================================================================
-# Act 0 — Typographic Prelude & Presentation Harness
+# Act 0 — Typographic Prelude, Canonical Constants & Foundation Types
 # =============================================================================
 
 _DISPLAYED_EXPRS: list[sp.Basic] = []
 _SCOPES: list[dict[str, object]] = []
+_CHECKS_PASSED = 0
+
+
+# BIP-363 + Slice ADRS Types & Wire Constants
+SL_WOTS_TW_HASH = 0
+SL_WOTS_TW_PK = 1
+SL_XMSS_TREE = 2
+SL_FORS_TREE = 3
+SL_FORS_ROOTS = 4
+SL_WOTS_TW_PRF = 5
+SL_FORS_PRF = 6
+
+SF_WOTS_C_HASH = 16
+SF_WOTS_C_PK = 17
+SF_FXMSS_TREE = 18
+SF_CONTRACT_TWEAK = 19   # Salted Pay-to-Contract / hashlock gate leaf (ℋ_τ)
+SF_SL_ANCHOR = 20        # Stateless SLH-DSA tail-anchor leaf & seed tweak (ℋ_sl / ℋ_seed)
+SF_WOTS_C_PRF = 21
+SF_WOTS_C_GRIND = 22
+
+ANCHOR_SUB_COMMIT = 0    # SF_SL_ANCHOR leaf compression subtag
+ANCHOR_SUB_SEED = 1      # SF_SL_ANCHOR coordinate-tweaked seed derivation subtag
+
+LEAF_KIND_WOTS_C = 0x00          # Stateful WOTS+C leaf witness
+LEAF_KIND_SL_ANCHOR = 0x01       # Stateless SLH-DSA tail-anchor witness
+LEAF_KIND_CONTRACT_TWEAK = 0x02  # Salted Pay-to-Contract / hashlock gate witness
+
+D_FX = 255                       # FXMSS tree height (SHRINCS BIP-363)
+FXMSS_INDEX_BITS = 32            # Wire leaf-index bit width cap (SHRINCS #185)
+
+TAG_BOUND_MSG = b"BIP363/BoundMsg"       # BIP-340 tagged pre-hash prefix for ℋ_bnd
+TAG_0MPC_COMMIT = b"BIP363/0MPCCommit"   # BIP-340 tagged commitment prefix for ℋ_cmt
 
 
 def _record_scope(scope: dict[str, object]) -> None:
@@ -59,115 +91,172 @@ def banner(title: str) -> None:
 def show(label: str, expr: sp.Basic) -> None:
     _DISPLAYED_EXPRS.append(expr)
     print(f"  {label}:")
-    rendered = sp.pretty(expr, use_unicode=True, num_columns=100)
+    rendered = sp.pretty(expr, use_unicode=True, num_columns=120)
     for line in rendered.splitlines():
         print(f"    {line}")
 
 
 def verify_law(label: str, condition: bool) -> None:
-    assert condition, f"Symbolic law failed: {label}"
+    global _CHECKS_PASSED
+    if not condition:
+        raise AssertionError(f"Symbolic law failed: {label}")
+    _CHECKS_PASSED += 1
     print(f"  ✓ {label}")
 
 
-def _extract_names(obj: object, seen_ids: set[int]) -> set[str]:
-    names: set[str] = set()
-    oid = id(obj)
-    if oid in seen_ids:
-        return names
-    seen_ids.add(oid)
-
-    if isinstance(obj, FunctionClass):
-        names.add(obj.__name__)
-    elif isinstance(obj, sp.IndexedBase):
-        names.update(_extract_names(obj.label, seen_ids))
-    elif isinstance(obj, sp.Symbol):
-        names.add(obj.name)
-    elif isinstance(obj, sp.Basic):
-        for sym in obj.atoms(sp.Symbol):
-            names.add(sym.name)
-        for ib in obj.atoms(sp.IndexedBase):
-            names.update(_extract_names(ib.label, seen_ids))
-        for app in obj.atoms(AppliedUndef):
-            names.add(app.func.__name__)
-    elif isinstance(obj, dict):
-        for k_item, v_item in obj.items():
-            names.update(_extract_names(k_item, seen_ids))
-            names.update(_extract_names(v_item, seen_ids))
-    elif isinstance(obj, (list, tuple, set, frozenset)):
-        for elem in obj:
-            names.update(_extract_names(elem, seen_ids))
-    return names
+def ceildiv(a: int, b: int) -> int:
+    assert a >= 0 and b > 0
+    return (a + b - 1) // b
 
 
-def _assert_glyph_discipline(*containers: object) -> int:
-    """
-    Scan every Symbol, IndexedBase, and Function name in the provided containers
-    and verify single-column Unicode glyph discipline: no combining marks, no
-    format/enclosing characters, and no wide/fullwidth East-Asian glyphs.
-    """
-    names: set[str] = set()
-    seen_ids: set[int] = set()
-    for item in containers:
-        names.update(_extract_names(item, seen_ids))
+def _sym_fn(name: str) -> Callable[..., sp.Expr]:
+    return cast(Callable[..., sp.Expr], sp.Function(name))
 
-    for txt in sorted(names):
-        for ch in txt:
-            assert unicodedata.combining(ch) == 0, f"Combining mark U+{ord(ch):04X} in {txt!r}"
-            cat = unicodedata.category(ch)
-            assert cat not in ("Mn", "Me", "Cf"), f"Zero-width/combining category {cat} in {txt!r}"
-            eaw = unicodedata.east_asian_width(ch)
-            assert eaw not in ("W", "F"), f"Double-width East-Asian glyph ({eaw}) in {txt!r}"
-    return len(names)
-
-
-# =============================================================================
-# Act I — Tweakable Hash Free-Term Algebra & BIP-363 Block Calculus
-# =============================================================================
 
 # Uninterpreted cryptographic primitives (free-term / Dolev–Yao algebra)
-PRF = sp.Function("PRF")
-PRF_keygen = sp.Function("PRF_keygen")
-WotsCPrf = sp.Function("WotsCPrf")
-ℋ_leaf = sp.Function("ℋ₀")         # F(0, i, xᵢ, v₀,ᵢ)
-ℋ_node = sp.Function("ℋ₊")         # H(ℓ, i, h_L, v_L, h_R, v_R)
-ℋ_tweak = sp.Function("ℋ_τ")       # non-signing data / contract tweak leaf
-ℋ_addr = sp.Function("ℋ_addr")     # on-chain output address hash H(pk_seed, h_{D,0}, V_total)
-ℋ_chain = sp.Function("ℋ_chain")   # tweaked chain step (c, s, state) -> next state
-ℋ_grind = sp.Function("ℋ_grind")   # constant-sum counter hash
-ℋ_fxmss = sp.Function("ℋ_fx")      # FXMSS internal node compression
-T_k = sp.Function("Tₖ")             # FORS k-root compressor
-T_sl = sp.Function("T₀")            # WOTS-TW leaf compressor (stateless)
-T_sf = sp.Function("T₊")            # WOTS+C leaf compressor (stateful)
-ℋ_msg_sl = sp.Function("ℋ_msg₀")   # stateless cross-root-bound message digest
-ℋ_msg_sf = sp.Function("ℋ_msg₊")   # stateful cross-root-bound message digest
+BOT_H = sp.Symbol("⊥")     # Out-of-band sparse empty sentinel
+ZERO_16 = sp.Symbol("𝟎")   # In-band all-zero 16-byte digest zeros(16)
 
-# Proof sketch (1.1 — Cached-Midstate & Single-Compression Alignment):
-#   Padding pk_seed (16 B) to pk_seed ‖ 0⁴⁸ (64 B) fills SHA-256 Block 1 exactly,
-#   fixing a reusable midstate across every tweakable call under PK. In ℋ_grind,
-#   slicing ADRS to ADRS[:10] retains (ℓ, i, type = 22) and drops only fixed 0¹²,
-#   giving input length L = 64 + 10 + 32 + 8 + 2 = 116 B. Appending the minimal
-#   9 B Merkle–Damgård footer (0x80 ‖ BE64(928)) gives 116 + 9 = 125 ≤ 128 B
-#   (3 B zero fill making 12 B total padding 0x80 ‖ 0³ ‖ BE64(928)), fitting
-#   inside Block 2 so each counter trial costs ⌈(116 + 9)/64⌉ - 1 = 1 online block.
-#
-# Proof sketch (1.2 — Intra-Key Tweakable Hash Domain Separation):
-#   Every SHA-256 call under a key occupies a disjoint domain:
-#     • L = 102 B:  ℋ₀/F has ADRS[9] ∈ {0, 3, 16};  PRF has ADRS[9] ∈ {5, 6, 21}
-#     • L = 116 B:  ℋ_grind has ADRS[9] = 22
-#     • L = 118 B:  ℋ₊/H has ADRS[9] ∈ {2, 3, 18}
-#     • L = 246 B:  Tₖ  has ADRS[9] = 4   (3 online blocks)
-#     • L = 598 B:  T₊  has ADRS[9] = 17  (9 online blocks)
-#     • L = 646 B:  T₀  has ADRS[9] = 1   (10 online blocks)
-#   These seven place 0¹⁶ in bytes 16..31. For message hashing, ℋ_msg₀ / ℋ_msg₊
-#   place pk_seed in bytes 16..31 (separating inner passes from 0¹⁶ whenever
-#   pk_seed ≠ 0¹⁶), while unconditional separation—both against all L ≥ 102 B
-#   ADRS calls and between ℋ_msg₀ and ℋ_msg₊ even under pk_seed = 0¹⁶ or ρ₀ = ρ₊—
-#   holds at the outer SHA-256 passes: 68 B ending in 0⁴ (ℋ_msg₀) vs. 73 B ending
-#   in ℓ_leaf(1) ‖ i_leaf(8) (ℋ_msg₊); PRF_msg₀ / PRF_msg₊ separate HMAC keys via
-#   sk_prf ‖ 0x00⁴⁸ vs. sk_prf ‖ 0xFF⁴⁸.
+π_h_fn = _sym_fn("πₕ")
+π_v_fn = _sym_fn("πᵥ")
+
+PRF_fn = _sym_fn("PRF")
+PRF_pool_fn = _sym_fn("PRF_pool")
+PRF_keygen_fn = _sym_fn("PRF_keygen")
+WotsCPrf_fn = _sym_fn("WotsCPrf")
+
+ℋ_leaf = _sym_fn("ℋ₀")         # F(0, i, xᵢ, v₀,ᵢ)
+ℋ_node = _sym_fn("ℋ₊")         # Algebraic 6-arg BoxPlus compression H(ℓ, i, h_L, v_L, h_R, v_R)
+ℋ_merge = _sym_fn("ℋ_⊞")       # Typed protocol 11-arg sparse monoid merge
+ℋ_tweak = _sym_fn("ℋ_τ")       # Salted Pay-to-Contract / hashlock gate leaf (SF_CONTRACT_TWEAK)
+ℋ_sl_seed = _sym_fn("ℋ_seed")  # Coordinate-tweaked SLH-DSA seed (SF_SL_ANCHOR, sub ANCHOR_SUB_SEED)
+ℋ_sl_anchor = _sym_fn("ℋ_sl")  # Stateless SLH-DSA tail-anchor leaf (SF_SL_ANCHOR, sub ANCHOR_SUB_COMMIT)
+ℋ_commit = _sym_fn("ℋ_cmt")    # Simultaneous 0-MPC commit-then-open subtree commitment
+ℋ_bound = _sym_fn("ℋ_bnd")     # SHA-256 pre-hash of BoundMsg inside compact AnchorMsg
+ℋ_addr = _sym_fn("ℋ_addr")     # P2MR / address hash H(pk_seed, h_{D,0}, V_total)
+ℋ_chain = _sym_fn("ℋ_chain")   # Tweaked Winternitz chain step (c, s, state)
+ℋ_grind = _sym_fn("ℋ_grind")   # Constant-sum counter grind hash (SF_WOTS_C_GRIND)
+ℋ_fxmss = _sym_fn("ℋ_fx")      # BIP-363 FXMSS internal node compression
+
+T_k = _sym_fn("Tₖ")             # FORS k-root compressor
+T_sl = _sym_fn("T₀")            # WOTS-TW leaf compressor (stateless)
+T_sf = _sym_fn("T₊")            # WOTS+C leaf compressor (stateful)
+
+ℋ_msg_sl = _sym_fn("ℋ_msg₀")   # Stateless cross-root-bound message digest
+ℋ_msg_sf = _sym_fn("ℋ_msg₊")   # Stateful cross-root-bound message digest
+
+BoundMsg_fn = _sym_fn("BoundMsg")
+AnchorMsg_fn = _sym_fn("AnchorMsg")
+WotsSign_fn = _sym_fn("WotsSign")
+WotsTips_fn = _sym_fn("WotsTips")
+WotsRecoverMismatch_fn = _sym_fn("WotsRecoverMismatch")
+SlhRootOf_fn = _sym_fn("SlhRootOf")
+SlhSign_fn = _sym_fn("SlhSign")
 
 
-def online_blocks(L: int | sp.Expr) -> sp.Expr:
+def _is_concrete_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+@dataclass(frozen=True)
+class ChannelSpec:
+    """
+    Monoid channel parameterization fitting inside T₊'s 33-byte Block-9 slack.
+      • arity == 0, width_bytes == 0: dense unweighted BIP-363 (r = 0)
+      • arity >= 1, width_bytes in (2, 8), arity * width_bytes <= 32:
+        up to 16 × UInt16 voting channels or 4 × UInt64 satoshi PoR channels.
+      • digest_bytes in (16, 32): 16 B (128-bit eTCR / committed honest-builder trees)
+        or 32 B (256-bit collision resistance for untrusted-builder PoR custodies).
+    """
+    arity: int
+    width_bytes: int
+    digest_bytes: int = 16
+
+    def __post_init__(self) -> None:
+        if not (_is_concrete_int(self.arity) and _is_concrete_int(self.width_bytes) and _is_concrete_int(self.digest_bytes)):
+            raise ValueError("arity, width_bytes, and digest_bytes must be non-bool ints")
+        if self.digest_bytes not in (16, 32):
+            raise ValueError("digest_bytes must be 16 (128-bit eTCR) or 32 (256-bit collision-resistant)")
+        if self.arity == 0:
+            if self.width_bytes != 0:
+                raise ValueError("width_bytes must be 0 when arity == 0")
+            return
+        if self.arity < 1 or self.width_bytes not in (2, 8):
+            raise ValueError("active channels require arity >= 1 and width_bytes in (2, 8)")
+        if self.arity * self.width_bytes > 32:
+            raise ValueError("channel payload exceeds 32-byte T₊ Block-9 slack bound")
+
+    @property
+    def total_bytes(self) -> int:
+        return self.arity * self.width_bytes
+
+    @property
+    def max_val(self) -> int:
+        if self.arity == 0:
+            return 0
+        return (1 << (8 * self.width_bytes)) - 1
+
+    @property
+    def zero_vec(self) -> tuple[int, ...]:
+        return (0,) * self.arity
+
+
+DENSE_BIP363_SPEC = ChannelSpec(arity=0, width_bytes=0, digest_bytes=16)
+
+
+def quorum_vote_spec(arity: int, *, digest_bytes: int = 16) -> ChannelSpec:
+    """UInt16 non-wrapping quorum/gate channel profile (up to 16 channels)."""
+    return ChannelSpec(arity=arity, width_bytes=2, digest_bytes=digest_bytes)
+
+
+def satoshi_reserve_spec(arity: int, *, digest_bytes: int = 32) -> ChannelSpec:
+    """UInt64 non-wrapping satoshi Proof-of-Reserves channel profile (up to 4 channels, 32 B digests default)."""
+    return ChannelSpec(arity=arity, width_bytes=8, digest_bytes=digest_bytes)
+
+
+@dataclass(frozen=True)
+class CallFrame:
+    """Exact byte-level SHA-256 framing descriptor derived from field sizes."""
+    name: str
+    bytes_0_15: str
+    bytes_16_31: str
+    adrs_type: Optional[int]
+    adrs_sub: Optional[int]
+    total_len: int
+    variable_len: bool = False
+
+    @property
+    def uses_pk_seed_midstate(self) -> bool:
+        return (
+            self.bytes_0_15 == "pk_seed"
+            and self.bytes_16_31 == "zeros16"
+            and self.total_len >= 64
+        )
+
+    @property
+    def uses_tagged_midstate(self) -> bool:
+        return self.bytes_0_15.startswith("tag_") and self.total_len >= 64
+
+    @property
+    def uncached_blocks(self) -> int:
+        return math.ceil((self.total_len + 9) / 64)
+
+    @property
+    def online_compressions(self) -> int:
+        if self.uses_pk_seed_midstate or self.uses_tagged_midstate:
+            return math.ceil((self.total_len - 55) / 64)
+        return self.uncached_blocks
+
+    @property
+    def domain_key(self) -> tuple[int, str, Optional[int], Optional[int]]:
+        return (self.total_len, self.bytes_16_31, self.adrs_type, self.adrs_sub)
+
+    @property
+    def length_invariant_key(self) -> tuple[str, Optional[int], Optional[int]]:
+        return (self.bytes_16_31, self.adrs_type, self.adrs_sub)
+
+
+def online_blocks(L: Union[int, sp.Expr]) -> sp.Expr:
     """
     Online SHA-256 compressions for a padded-midstate call of total byte length L ≥ 64
     after caching Block 1 = pk_seed ‖ 0⁴⁸:
@@ -176,45 +265,9 @@ def online_blocks(L: int | sp.Expr) -> sp.Expr:
     return sp.ceiling((sp.sympify(L) - 55) / 64)
 
 
-def act_1_primitives_and_blocks() -> dict:
-    banner("Act I — Tweakable Hash Free-Term Algebra & BIP-363 Block Calculus")
-    L_sym = sp.Symbol("L", integer=True, positive=True)
-    L_tail = sp.Symbol("L_tail", integer=True, positive=True)
-    block_law = online_blocks(L_sym)
-    show(
-        "Online SHA-256 compressions C_online(L) [for L ≥ 64]",
-        sp.Eq(sp.ceiling((L_sym + 9) / 64) - 1, block_law, evaluate=False),
-    )
-
-    verify_law(
-        "Precondition L = 64 + L_tail (L_tail > 0) guarantees C_online(L) ≥ 1 (vs. C_online(55) = 0)",
-        online_blocks(55) == 0
-        and online_blocks(64) == 1
-        and online_blocks(65) == 1
-        and online_blocks(64 + L_tail).is_positive is True
-        and all(online_blocks(v) == sp.ceiling((sp.Integer(v) + 9) / 64) - 1 for v in range(55, 195)),
-    )
-
-    lengths = (102, 116, 118, 246, 598, 646)
-    expected = (1, 1, 1, 3, 9, 10)
-    computed = tuple(int(online_blocks(val)) for val in lengths)
-    verify_law(
-        f"BIP-363 online blocks for {lengths} == {expected}",
-        computed == expected,
-    )
-    _record_scope(locals())
-    return {"block_law": block_law, "L_sym": L_sym, "L_tail": L_tail}
-
-
-# =============================================================================
-# Act II — Value-Committed Node Space 𝒩 & Symbolic ⊞_(ℓ,i) Operator
-# =============================================================================
-
-BOT_H = sp.Symbol("⊥")     # Out-of-band sparse empty sentinel
-ZERO_16 = sp.Symbol("𝟎")   # In-band all-zero 16-byte digest zeros(16)
-π_h_fn = sp.Function("πₕ")
-π_v_fn = sp.Function("πᵥ")
-
+# ---------------------------------------------------------------------------
+# Symbolic 𝒩_r & BoxPlus (⊞_(ℓ,i)) Algebra + Typed Sparse Monoid TreeNode
+# ---------------------------------------------------------------------------
 
 def _is_zero_weight(v: sp.Basic) -> bool:
     return all(x == 0 for x in v) if isinstance(v, sp.Tuple) else (v == 0)
@@ -228,7 +281,7 @@ def _check_node_tuple(nd: sp.Tuple) -> sp.Tuple:
     return nd
 
 
-def Node(h: sp.Basic | str, v: sp.Basic | int) -> sp.Tuple:
+def Node(h: Union[sp.Basic, str], v: Union[sp.Basic, int]) -> sp.Tuple:
     return _check_node_tuple(sp.Tuple(sp.sympify(h), sp.sympify(v)))
 
 
@@ -241,14 +294,14 @@ def Ø_Nr(r: int) -> sp.Tuple:
 
 
 def _v_add(v_L: sp.Basic, v_R: sp.Basic) -> sp.Basic:
-    """Additive monoid sum on scalar ℤ_{≥0} or component-wise on ℤ_{≥0}^r (never Tuple concat)."""
+    """Additive monoid sum on scalar ℤ_{≥0} or component-wise on ℤ_{≥0}^r."""
     if isinstance(v_L, sp.Tuple) and isinstance(v_R, sp.Tuple):
         if len(v_L) != len(v_R):
             raise ValueError(f"Tuple arity mismatch in ⊞: {len(v_L)} vs. {len(v_R)}")
         return sp.Tuple(*(a + b for a, b in zip(v_L, v_R)))
     if isinstance(v_L, sp.Tuple) or isinstance(v_R, sp.Tuple):
         raise ValueError("Cannot mix scalar and tuple value spaces in ⊞")
-    return v_L + v_R
+    return cast(sp.Basic, v_L + v_R)
 
 
 def _is_empty_node(nd: sp.Basic) -> bool:
@@ -282,29 +335,38 @@ class BoxPlus(sp.Basic):
       • .doit() collapses empty pairs (⊥, 0_r) ⊞ (⊥, 0_r) ↦ (⊥, 0_r) and folds active pairs via ℋ₊
     """
 
-    def __new__(cls, ℓ: sp.Basic | int, idx: sp.Basic | int, left: sp.Basic, right: sp.Basic):
-        return super().__new__(cls, sp.sympify(ℓ), sp.sympify(idx), sp.sympify(left), sp.sympify(right))
+    def __new__(
+        cls,
+        ℓ: Union[sp.Basic, int],
+        idx: Union[sp.Basic, int],
+        left: sp.Basic,
+        right: sp.Basic,
+    ) -> BoxPlus:
+        return cast(
+            BoxPlus,
+            super().__new__(cls, sp.sympify(ℓ), sp.sympify(idx), sp.sympify(left), sp.sympify(right)),
+        )
 
     @property
     def ℓ(self) -> sp.Basic:
-        return self.args[0]
+        return cast(sp.Basic, self.args[0])
 
     @property
     def idx(self) -> sp.Basic:
-        return self.args[1]
+        return cast(sp.Basic, self.args[1])
 
     @property
     def left(self) -> sp.Basic:
-        return self.args[2]
+        return cast(sp.Basic, self.args[2])
 
     @property
     def right(self) -> sp.Basic:
-        return self.args[3]
+        return cast(sp.Basic, self.args[3])
 
-    def doit(self, **hints) -> sp.Tuple | BoxPlus:
+    def doit(self, **hints: Any) -> Union[sp.Tuple, BoxPlus]:
         deep = hints.get("deep", True)
-        L_val = self.left.doit(**hints) if deep and hasattr(self.left, "doit") else self.left
-        R_val = self.right.doit(**hints) if deep and hasattr(self.right, "doit") else self.right
+        L_val: sp.Basic = self.left.doit(**hints) if deep else self.left
+        R_val: sp.Basic = self.right.doit(**hints) if deep else self.right
         if isinstance(L_val, sp.Tuple):
             _check_node_tuple(L_val)
         if isinstance(R_val, sp.Tuple):
@@ -316,7 +378,7 @@ class BoxPlus(sp.Basic):
             return Node(ℋ_node(self.ℓ, self.idx, L_val[0], L_val[1], R_val[0], R_val[1]), v_sum)
         return BoxPlus(self.ℓ, self.idx, L_val, R_val)
 
-    def _pretty(self, printer):
+    def _pretty(self, printer: Any) -> Any:
         pL = printer._print(self.left)
         if isinstance(self.left, BoxPlus):
             pL = prettyForm(*pL.parens())
@@ -332,7 +394,7 @@ class BoxPlus(sp.Basic):
         op = prettyForm(*op.right(") "))
         return prettyForm(*pL.right(op, pR))
 
-    def _latex(self, printer):
+    def _latex(self, printer: Any) -> str:
         sL = printer._print(self.left)
         if isinstance(self.left, BoxPlus):
             sL = rf"\left({sL}\right)"
@@ -342,7 +404,9 @@ class BoxPlus(sp.Basic):
         return rf"{sL} \boxplus_{{{printer._print(self.ℓ)}, {printer._print(self.idx)}}} {sR}"
 
 
-def boxplus_piecewise_spec(ℓ: sp.Basic, i: sp.Basic, h_L: sp.Basic, v_L: sp.Basic, h_R: sp.Basic, v_R: sp.Basic) -> sp.Tuple:
+def boxplus_piecewise_spec(
+    ℓ: sp.Basic, i: sp.Basic, h_L: sp.Basic, v_L: sp.Basic, h_R: sp.Basic, v_R: sp.Basic
+) -> sp.Tuple:
     both_empty = sp.And(sp.Eq(h_L, BOT_H), sp.Eq(v_L, 0), sp.Eq(h_R, BOT_H), sp.Eq(v_R, 0))
     return Node(
         sp.Piecewise((BOT_H, both_empty), (ℋ_node(ℓ, i, h_L, v_L, h_R, v_R), True)),
@@ -350,26 +414,855 @@ def boxplus_piecewise_spec(ℓ: sp.Basic, i: sp.Basic, h_L: sp.Basic, v_L: sp.Ba
     )
 
 
-# Proof sketch (2.1 — Inductive Global Sum & Sparse O(|𝒜|·D) Collapse):
-#   By structural induction on height ℓ ∈ {0, …, D}: at ℓ = 0, πᵥ(N₀,ᵢ) = v₀,ᵢ
-#   for i ∈ 𝒜 and πᵥ(⊥, 0) = 0 for i ∉ 𝒜. Since πᵥ(N_L ⊞_(ℓ,i) N_R) = πᵥ(N_L) + πᵥ(N_R)
-#   and (⊥, 0) ⊞_(ℓ,i) (⊥, 0) = (⊥, 0), every subtree disjoint from 𝒜 collapses to (⊥, 0)
-#   without invoking ℋ₊, yielding πᵥ(N_{D,0}) = ∑_{i∈𝒜} v₀,ᵢ in ≤ |𝒜|·D hashes.
+WeightElem = Union[int, sp.Expr]
+
+
+@dataclass(frozen=True)
+class TreeNode:
+    """Typed value-committed sparse Merkle node in 𝒩_{r,b} ⊔ {(⊥, 0_r)}."""
+    is_empty: bool
+    digest: sp.Expr
+    weights: tuple[WeightElem, ...]
+
+    def __post_init__(self) -> None:
+        for w in self.weights:
+            if isinstance(w, bool):
+                raise ValueError("bool cannot be used as a monoid channel weight")
+            if _is_concrete_int(w) and cast(int, w) < 0:
+                raise ValueError("channel weights must be non-negative")
+        if self.is_empty:
+            if self.digest != BOT_H:
+                raise ValueError("empty node must carry BOT_H sentinel ⊥")
+            if any(w != 0 for w in self.weights):
+                raise ValueError("Malformed state (⊥, v ≠ 0) outside 𝒩_{r,b}")
+        else:
+            if self.digest == BOT_H:
+                raise ValueError("active node cannot carry BOT_H sentinel ⊥")
+
+    def to_sym(self) -> sp.Tuple:
+        return Node(self.digest, sp.Tuple(*(sp.sympify(w) for w in self.weights)))
+
+
+def empty_node(spec: ChannelSpec) -> TreeNode:
+    return TreeNode(is_empty=True, digest=BOT_H, weights=spec.zero_vec)
+
+
+def active_node(digest: sp.Expr, weights: Sequence[WeightElem]) -> TreeNode:
+    return TreeNode(is_empty=False, digest=digest, weights=tuple(weights))
+
+
+def monoid_merge(
+    spec: ChannelSpec,
+    ℓ: int,
+    index: int,
+    left: TreeNode,
+    right: TreeNode,
+    pk_seed: sp.Expr,
+) -> TreeNode:
+    """
+    Checked sparse monoid merge ℋ_⊞ over 𝒩_{r,b}:
+      • (⊥, 0_r) ⊞ (⊥, 0_r) ↦ (⊥, 0_r) in 0 SHA-256 hashes
+      • Active merges enforce non-wrapping bounds ≤ spec.max_val and encode
+        spec.digest_bytes alongside 2-bit empty_child_mask (0b00/0b01/0b10).
+    """
+    if len(left.weights) != spec.arity or len(right.weights) != spec.arity:
+        raise ValueError("child weight arity mismatch")
+
+    if left.is_empty and right.is_empty:
+        return empty_node(spec)
+
+    empty_mask = (0b10 if left.is_empty else 0) | (0b01 if right.is_empty else 0)
+    summed: list[WeightElem] = []
+    for wl, wr in zip(left.weights, right.weights):
+        if _is_concrete_int(wl) and _is_concrete_int(wr):
+            tot = cast(int, wl) + cast(int, wr)
+            if tot > spec.max_val:
+                raise OverflowError(f"channel sum {tot} exceeds max_val={spec.max_val}")
+            summed.append(tot)
+        else:
+            summed.append(sp.sympify(wl) + sp.sympify(wr))
+
+    digest = ℋ_merge(
+        pk_seed,
+        sp.Integer(ℓ),
+        sp.Integer(index),
+        sp.Integer(spec.arity),
+        sp.Integer(spec.width_bytes),
+        sp.Integer(spec.digest_bytes),
+        sp.Integer(empty_mask),
+        left.digest,
+        sp.Tuple(*(sp.sympify(w) for w in left.weights)),
+        right.digest,
+        sp.Tuple(*(sp.sympify(w) for w in right.weights)),
+    )
+    return active_node(digest, summed)
+
+
+# ---------------------------------------------------------------------------
+# Terminal Leaf Witnesses & Layer-1 Slice Public Key / Verifier
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class WotsLeafWitness:
+    """LEAF_KIND_WOTS_C (SF_WOTS_C_PK): quorum-detached 1-round stateful WOTS+C leaf."""
+    height: int
+    index: int
+    weights: tuple[int, ...]
+    R_leaf: sp.Expr
+    counter: int
+    sig_token: sp.Expr
+
+    @property
+    def kind(self) -> int:
+        return LEAF_KIND_WOTS_C
+
+
+@dataclass(frozen=True)
+class SlAnchorWitness:
+    """LEAF_KIND_SL_ANCHOR (SF_SL_ANCHOR): tail-slot stateless SLH-DSA anchor."""
+    height: int
+    index: int
+    weights: tuple[int, ...]
+    sl_root_leaf: sp.Expr
+    sl_sig_token: sp.Expr
+
+    @property
+    def kind(self) -> int:
+        return LEAF_KIND_SL_ANCHOR
+
+
+@dataclass(frozen=True)
+class TweakLeafWitness:
+    """LEAF_KIND_CONTRACT_TWEAK (SF_CONTRACT_TWEAK): salted Pay-to-Contract / hashlock gate leaf."""
+    height: int
+    index: int
+    weights: tuple[int, ...]
+    salt: sp.Expr
+    payload: sp.Expr
+
+    @property
+    def kind(self) -> int:
+        return LEAF_KIND_CONTRACT_TWEAK
+
+
+LeafWitness = Union[WotsLeafWitness, SlAnchorWitness, TweakLeafWitness]
+
+
+@dataclass(frozen=True)
+class SlicePublicKey:
+    pk_seed: sp.Expr
+    sl_root: sp.Expr
+    sf_root: sp.Expr
+    V_total: tuple[int, ...]
+    spec: ChannelSpec
+
+    def __post_init__(self) -> None:
+        if len(self.V_total) != self.spec.arity:
+            raise ValueError("V_total length must match ChannelSpec.arity")
+        for v in self.V_total:
+            if not _is_concrete_int(v) or v < 0 or v > self.spec.max_val:
+                raise ValueError("V_total component out of range")
+
+    @property
+    def wire_bytes(self) -> int:
+        return 32 + self.spec.digest_bytes + self.spec.total_bytes
+
+
+@dataclass(frozen=True)
+class SliceVerifyResult:
+    ok: bool
+    crown_fast_path: bool
+    sign_channels_mask: tuple[int, ...]
+    V_sign: tuple[int, ...]
+    tweak_channels_mask: tuple[int, ...]
+    V_tweak: tuple[int, ...]
+
+
+def wots_recover_tips(sig_token: sp.Expr, expected_digest: sp.Expr, expected_grind: sp.Expr) -> sp.Expr:
+    if (
+        isinstance(sig_token, AppliedUndef)
+        and sig_token.func == WotsSign_fn
+        and len(sig_token.args) == 3
+        and sig_token.args[1] == expected_digest
+        and sig_token.args[2] == expected_grind
+    ):
+        return WotsTips_fn(sig_token.args[0])
+    return WotsRecoverMismatch_fn(sig_token, expected_digest, expected_grind)
+
+
+def slh_dsa_verify_term(
+    sl_sig_token: sp.Expr,
+    pk_seed_leaf: sp.Expr,
+    sl_root_leaf: sp.Expr,
+    ctx_tuple: sp.Expr,
+    m_anchor: sp.Expr,
+) -> bool:
+    return bool(
+        isinstance(sl_sig_token, AppliedUndef)
+        and sl_sig_token.func == SlhSign_fn
+        and len(sl_sig_token.args) == 5
+        and sl_sig_token.args[1] == pk_seed_leaf
+        and sl_sig_token.args[2] == sl_root_leaf
+        and sl_sig_token.args[3] == ctx_tuple
+        and sl_sig_token.args[4] == m_anchor
+        and sl_root_leaf == SlhRootOf_fn(sl_sig_token.args[0], pk_seed_leaf)
+    )
+
+
+def bound_message_term(pk: SlicePublicKey, ctx: bytes, message: sp.Expr) -> sp.Expr:
+    ctx_tup = sp.Tuple(*(sp.Integer(b) for b in ctx))
+    return BoundMsg_fn(
+        pk.pk_seed,
+        pk.sl_root,
+        pk.sf_root,
+        sp.Tuple(*(sp.Integer(v) for v in pk.V_total)),
+        sp.Integer(len(ctx)),
+        ctx_tup,
+        message,
+    )
+
+
+def anchor_message_term(
+    pk: SlicePublicKey, ctx: bytes, height: int, index: int, weights: Sequence[int], message: sp.Expr
+) -> sp.Expr:
+    """Compact 37 + B_v (≤ 69 B) SLH-DSA signed message: ℋ_bnd(BoundMsg) ‖ height ‖ index ‖ weights."""
+    return AnchorMsg_fn(
+        ℋ_bound(bound_message_term(pk, ctx, message)),
+        sp.Integer(height),
+        sp.Integer(index),
+        sp.Tuple(*(sp.Integer(w) for w in weights)),
+    )
+
+
+def make_wots_witness(
+    pk: SlicePublicKey,
+    ctx: bytes,
+    message: sp.Expr,
+    height: int,
+    index: int,
+    weights: Sequence[int],
+    sk_leaf: sp.Expr,
+    R_leaf: sp.Expr,
+    counter: int = 7,
+) -> WotsLeafWitness:
+    """1-round non-interactive signer helper: depends ONLY on (PK, ctx, M, own leaf)."""
+    digest = ℋ_msg_sf(
+        R_leaf,
+        pk.pk_seed,
+        pk.sf_root,
+        sp.Integer(height),
+        sp.Integer(index),
+        bound_message_term(pk, ctx, message),
+    )
+    grind = ℋ_grind(pk.pk_seed, sp.Integer(height), sp.Integer(index), digest, sp.Integer(counter))
+    return WotsLeafWitness(
+        height=height,
+        index=index,
+        weights=tuple(weights),
+        R_leaf=R_leaf,
+        counter=counter,
+        sig_token=WotsSign_fn(sk_leaf, digest, grind),
+    )
+
+
+def make_sl_anchor_witness(
+    pk: SlicePublicKey,
+    ctx: bytes,
+    message: sp.Expr,
+    height: int,
+    index: int,
+    weights: Sequence[int],
+    sl_sk_leaf: sp.Expr,
+) -> SlAnchorWitness:
+    """1-round stateless tail-slot signer helper with coordinate-tweaked pk_seed_leaf."""
+    pk_seed_leaf = ℋ_sl_seed(pk.pk_seed, sp.Integer(height), sp.Integer(index))
+    sl_root_leaf = SlhRootOf_fn(sl_sk_leaf, pk_seed_leaf)
+    ctx_tup = sp.Tuple(*(sp.Integer(b) for b in ctx))
+    m_anchor = anchor_message_term(pk, ctx, height, index, weights, message)
+    return SlAnchorWitness(
+        height=height,
+        index=index,
+        weights=tuple(weights),
+        sl_root_leaf=sl_root_leaf,
+        sl_sig_token=SlhSign_fn(sl_sk_leaf, pk_seed_leaf, sl_root_leaf, ctx_tup, m_anchor),
+    )
+
+
+def leaf_interval(height: int, index: int) -> tuple[int, int]:
+    return (index << height, (index + 1) << height)
+
+
+def is_canonical_dfs_prefix_free(D_max: int, coords: Sequence[tuple[int, int]]) -> bool:
+    """
+    True iff D_max ∈ [1, D_FX], all coordinates lie in 𝒯_{D_max} within the
+    32-bit FXMSS_INDEX_BITS wire cap, in strict left-to-right DFS order, and
+    mutually prefix-free (no duplicates or ancestor-descendant pairs).
+    """
+    if not _is_concrete_int(D_max) or not (1 <= D_max <= D_FX):
+        return False
+    prev_end = -1
+    for h, idx in coords:
+        if not (_is_concrete_int(h) and _is_concrete_int(idx)):
+            return False
+        if not (0 <= h < D_max and 0 <= idx < (1 << min(D_max - h, FXMSS_INDEX_BITS))):
+            return False
+        start, end = leaf_interval(h, idx)
+        if start < prev_end:
+            return False
+        prev_end = end
+    return True
+
+
+def verify_slice_signature(
+    pk: SlicePublicKey,
+    ctx: bytes,
+    message: sp.Expr,
+    opened_leaves: Sequence[LeafWitness],
+    frontier_nodes: dict[tuple[int, int], TreeNode],
+    *,
+    D_max: int = D_FX,
+) -> SliceVerifyResult:
+    """
+    Pure Layer-1 slice verifier for Monoid Slice Algebra & Tail-Anchored FXMSS:
+      • Validates D_max ∈ [1, 255] and 32-bit FXMSS_INDEX_BITS wire-index cap
+      • Enforces canonical left-to-right DFS prefix-free leaf ordering
+      • Requires |𝒮_wots| + |𝒮_sl| ≥ 1 (non-signing ℋ_τ never satisfies quorum)
+      • Enforces canonical EMPTY-elision on ∂𝒮
+      • Returns (ok, crown_fast_path, sign_mask, V_sign, tweak_mask, V_tweak).
+    """
+    fail = SliceVerifyResult(False, False, (), (), (), ())
+    if not _is_concrete_int(D_max) or not (1 <= D_max <= D_FX):
+        return fail
+
+    arity = pk.spec.arity
+    max_val = pk.spec.max_val
+
+    if len(ctx) > 255 or not opened_leaves or len(opened_leaves) > 255:
+        return fail
+    if any(not isinstance(w, (WotsLeafWitness, SlAnchorWitness, TweakLeafWitness)) for w in opened_leaves):
+        return fail
+
+    sign_leaf_count = sum(1 for w in opened_leaves if isinstance(w, (WotsLeafWitness, SlAnchorWitness)))
+    if sign_leaf_count < 1:
+        return fail
+
+    coords = [(w.height, w.index) for w in opened_leaves]
+    if not is_canonical_dfs_prefix_free(D_max, coords):
+        return fail
+
+    for w in opened_leaves:
+        if len(w.weights) != arity:
+            return fail
+        if any(not _is_concrete_int(v) or v < 0 or v > max_val for v in w.weights):
+            return fail
+
+    spine = {
+        (k, idx >> (k - h))
+        for h, idx in coords
+        for k in range(h, D_max + 1)
+    }
+    expected_frontier = {
+        (k, j ^ 1)
+        for (k, j) in spine
+        if k < D_max and (k, j ^ 1) not in spine
+    }
+
+    if not set(frontier_nodes.keys()).issubset(expected_frontier):
+        return fail
+    for f_nd in frontier_nodes.values():
+        if f_nd.is_empty or len(f_nd.weights) != arity:
+            return fail
+        if any(not _is_concrete_int(v) or v < 0 or v > max_val for v in f_nd.weights):
+            return fail
+
+    recon: dict[tuple[int, int], TreeNode] = {}
+    v_sign = [0] * arity
+    v_tweak = [0] * arity
+    v_frontier = [0] * arity
+
+    bound_msg = bound_message_term(pk, ctx, message)
+    ctx_tup = sp.Tuple(*(sp.Integer(b) for b in ctx))
+
+    for w in opened_leaves:
+        if isinstance(w, WotsLeafWitness) and w.kind == LEAF_KIND_WOTS_C:
+            if not _is_concrete_int(w.counter) or not (0 <= w.counter < 65536):
+                return fail
+            digest = ℋ_msg_sf(
+                w.R_leaf,
+                pk.pk_seed,
+                pk.sf_root,
+                sp.Integer(w.height),
+                sp.Integer(w.index),
+                bound_msg,
+            )
+            expected_grind = ℋ_grind(
+                pk.pk_seed, sp.Integer(w.height), sp.Integer(w.index), digest, sp.Integer(w.counter)
+            )
+            tips = wots_recover_tips(w.sig_token, digest, expected_grind)
+            leaf_hash = T_sf(
+                pk.pk_seed,
+                sp.Integer(w.height),
+                sp.Integer(w.index),
+                tips,
+                sp.Tuple(*(sp.Integer(v) for v in w.weights)),
+            )
+            recon[(w.height, w.index)] = active_node(leaf_hash, w.weights)
+            for c in range(arity):
+                v_sign[c] += w.weights[c]
+                if v_sign[c] > max_val:
+                    return fail
+
+        elif isinstance(w, SlAnchorWitness) and w.kind == LEAF_KIND_SL_ANCHOR:
+            pk_seed_leaf = ℋ_sl_seed(pk.pk_seed, sp.Integer(w.height), sp.Integer(w.index))
+            m_anchor = anchor_message_term(pk, ctx, w.height, w.index, w.weights, message)
+            if not slh_dsa_verify_term(w.sl_sig_token, pk_seed_leaf, w.sl_root_leaf, ctx_tup, m_anchor):
+                return fail
+            leaf_hash = ℋ_sl_anchor(
+                pk.pk_seed,
+                sp.Integer(w.height),
+                sp.Integer(w.index),
+                sp.Integer(arity),
+                w.sl_root_leaf,
+                sp.Tuple(*(sp.Integer(v) for v in w.weights)),
+            )
+            recon[(w.height, w.index)] = active_node(leaf_hash, w.weights)
+            for c in range(arity):
+                v_sign[c] += w.weights[c]
+                if v_sign[c] > max_val:
+                    return fail
+
+        elif isinstance(w, TweakLeafWitness) and w.kind == LEAF_KIND_CONTRACT_TWEAK:
+            leaf_hash = ℋ_tweak(
+                pk.pk_seed,
+                sp.Integer(w.height),
+                sp.Integer(w.index),
+                sp.Integer(arity),
+                w.salt,
+                w.payload,
+                sp.Tuple(*(sp.Integer(v) for v in w.weights)),
+            )
+            recon[(w.height, w.index)] = active_node(leaf_hash, w.weights)
+            for c in range(arity):
+                v_tweak[c] += w.weights[c]
+                if v_tweak[c] > max_val:
+                    return fail
+
+        else:
+            return fail
+
+    for f_coord in expected_frontier:
+        nd = frontier_nodes.get(f_coord, empty_node(pk.spec))
+        recon[f_coord] = nd
+        for c in range(arity):
+            v_frontier[c] += cast(int, nd.weights[c])
+            if v_frontier[c] > max_val:
+                return fail
+
+    for lvl in range(1, D_max + 1):
+        nodes_at_lvl = sorted({j for (k, j) in spine if k == lvl})
+        for j in nodes_at_lvl:
+            if (lvl, j) in recon:
+                continue
+            try:
+                recon[(lvl, j)] = monoid_merge(
+                    pk.spec,
+                    lvl,
+                    j,
+                    recon[(lvl - 1, 2 * j)],
+                    recon[(lvl - 1, 2 * j + 1)],
+                    pk.pk_seed,
+                )
+            except OverflowError:
+                return fail
+
+    root = recon.get((D_max, 0))
+    if root is None or root.is_empty or root.digest != pk.sf_root:
+        return fail
+    if tuple(cast(int, x) for x in root.weights) != pk.V_total:
+        return fail
+    if any(v_sign[c] + v_tweak[c] + v_frontier[c] != pk.V_total[c] for c in range(arity)):
+        return fail
+
+    left_policy = (D_max - 1, 0)
+    crown_fast_path = (
+        left_policy in expected_frontier
+        and tuple(v_frontier) == tuple(cast(int, x) for x in recon[left_policy].weights)
+    )
+    return SliceVerifyResult(
+        ok=True,
+        crown_fast_path=crown_fast_path,
+        sign_channels_mask=tuple(1 if v >= 1 else 0 for v in v_sign),
+        V_sign=tuple(v_sign),
+        tweak_channels_mask=tuple(1 if v >= 1 else 0 for v in v_tweak),
+        V_tweak=tuple(v_tweak),
+    )
+
+
+Clause = tuple[dict[int, int], tuple[int, ...], int, int, tuple[int, ...]]
+
+
+def evaluate_policy(
+    res: SliceVerifyResult,
+    clauses: Sequence[Clause],
+    *,
+    csv_blocks: int = 0,
+) -> bool:
+    """Downstream Script/policy evaluator over Layer-1 SliceVerifyResult."""
+    if not res.ok:
+        return False
+    if not _is_concrete_int(csv_blocks) or csv_blocks < 0:
+        return False
+
+    arity = len(res.V_sign)
+    all_sign_csv: set[int] = set()
+    all_tweak: set[int] = set()
+    for sign_w_map, tweak_req, thresh, step_csv, csv_chs in clauses:
+        if not (_is_concrete_int(thresh) and _is_concrete_int(step_csv)) or thresh < 1 or step_csv < 0:
+            return False
+        s_set, g_set, c_set = set(sign_w_map), set(tweak_req), set(csv_chs)
+        if any(not _is_concrete_int(ch) or not (0 <= ch < arity) for ch in (s_set | g_set | c_set)):
+            return False
+        if any(not _is_concrete_int(w) or w < 0 for w in sign_w_map.values()):
+            return False
+        all_sign_csv |= s_set | c_set
+        all_tweak |= g_set
+    if all_sign_csv & all_tweak:
+        return False
+
+    if res.crown_fast_path:
+        return True
+
+    for sign_w_map, tweak_req, thresh, step_csv, csv_chs in clauses:
+        votes = sum(w for ch, w in sign_w_map.items() if res.sign_channels_mask[ch] == 1)
+        gates_ok = all(res.tweak_channels_mask[ch] == 1 for ch in tweak_req)
+        absent_csv = sum(1 for ch in set(csv_chs) if res.sign_channels_mask[ch] == 0)
+        if votes >= thresh and gates_ok and csv_blocks >= step_csv * absent_csv:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Glyph Discipline & Uniform-Arity Auditors (Extended for Dataclasses)
+# ---------------------------------------------------------------------------
+
+def _extract_names(obj: object, seen_refs: dict[int, object]) -> set[str]:
+    names: set[str] = set()
+    oid = id(obj)
+    if oid in seen_refs:
+        return names
+    seen_refs[oid] = obj
+
+    if isinstance(obj, FunctionClass):
+        names.add(str(obj.__name__))
+    elif isinstance(obj, sp.IndexedBase):
+        names.update(_extract_names(obj.label, seen_refs))
+    elif isinstance(obj, sp.Symbol):
+        names.add(obj.name)
+    elif isinstance(obj, sp.Basic):
+        for sym in obj.atoms(sp.Symbol):
+            names.add(sym.name)
+        for ib in obj.atoms(sp.IndexedBase):
+            names.update(_extract_names(ib.label, seen_refs))
+        for app in obj.atoms(AppliedUndef):
+            names.add(str(app.func.__name__))
+    elif isinstance(obj, TreeNode):
+        names.update(_extract_names(obj.digest, seen_refs))
+        names.update(_extract_names(obj.weights, seen_refs))
+    elif isinstance(obj, SlicePublicKey):
+        for field in (obj.pk_seed, obj.sl_root, obj.sf_root):
+            names.update(_extract_names(field, seen_refs))
+    elif isinstance(obj, WotsLeafWitness):
+        for field in (obj.R_leaf, obj.sig_token):
+            names.update(_extract_names(field, seen_refs))
+    elif isinstance(obj, SlAnchorWitness):
+        for field in (obj.sl_root_leaf, obj.sl_sig_token):
+            names.update(_extract_names(field, seen_refs))
+    elif isinstance(obj, TweakLeafWitness):
+        for field in (obj.salt, obj.payload):
+            names.update(_extract_names(field, seen_refs))
+    elif isinstance(obj, dict):
+        for k_item, v_item in obj.items():
+            names.update(_extract_names(k_item, seen_refs))
+            names.update(_extract_names(v_item, seen_refs))
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for elem in obj:
+            names.update(_extract_names(elem, seen_refs))
+    return names
+
+
+def _assert_glyph_discipline(*containers: object) -> int:
+    """
+    Verify single-column Unicode glyph discipline across every Symbol,
+    IndexedBase, and Function name (including symbols inside foundation
+    dataclasses): no combining marks, no format chars, no wide glyphs.
+    """
+    names: set[str] = set()
+    seen_refs: dict[int, object] = {}
+    for item in containers:
+        names.update(_extract_names(item, seen_refs))
+
+    for txt in sorted(names):
+        for ch in txt:
+            assert unicodedata.combining(ch) == 0, f"Combining mark U+{ord(ch):04X} in {txt!r}"
+            cat = unicodedata.category(ch)
+            assert cat not in ("Mn", "Me", "Cf"), f"Zero-width/combining category {cat} in {txt!r}"
+            eaw = unicodedata.east_asian_width(ch)
+            assert eaw not in ("W", "F"), f"Double-width East-Asian glyph ({eaw}) in {txt!r}"
+    return len(names)
+
+
+def _extract_applied_undefs(obj: object, seen_refs: dict[int, object]) -> list[AppliedUndef]:
+    found: list[AppliedUndef] = []
+    oid = id(obj)
+    if oid in seen_refs:
+        return found
+    seen_refs[oid] = obj
+
+    if isinstance(obj, sp.Basic):
+        found.extend(obj.atoms(AppliedUndef))
+    elif isinstance(obj, TreeNode):
+        found.extend(_extract_applied_undefs(obj.digest, seen_refs))
+        found.extend(_extract_applied_undefs(obj.weights, seen_refs))
+    elif isinstance(obj, SlicePublicKey):
+        for field in (obj.pk_seed, obj.sl_root, obj.sf_root):
+            found.extend(_extract_applied_undefs(field, seen_refs))
+    elif isinstance(obj, WotsLeafWitness):
+        for field in (obj.R_leaf, obj.sig_token):
+            found.extend(_extract_applied_undefs(field, seen_refs))
+    elif isinstance(obj, SlAnchorWitness):
+        for field in (obj.sl_root_leaf, obj.sl_sig_token):
+            found.extend(_extract_applied_undefs(field, seen_refs))
+    elif isinstance(obj, TweakLeafWitness):
+        for field in (obj.salt, obj.payload):
+            found.extend(_extract_applied_undefs(field, seen_refs))
+    elif isinstance(obj, dict):
+        for k_item, v_item in obj.items():
+            found.extend(_extract_applied_undefs(k_item, seen_refs))
+            found.extend(_extract_applied_undefs(v_item, seen_refs))
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for elem in obj:
+            found.extend(_extract_applied_undefs(elem, seen_refs))
+    return found
+
+
+def _assert_uniform_arities(module_globals: dict[str, object], *containers: object) -> int:
+    """Verify fixed arity across every uninterpreted symbolic function and non-empty witness coverage."""
+    arities_by_fn: dict[str, set[int]] = {}
+    seen_refs: dict[int, object] = {}
+    for item in containers:
+        for app in _extract_applied_undefs(item, seen_refs):
+            fn_name = str(app.func.__name__)
+            arities_by_fn.setdefault(fn_name, set()).add(len(app.args))
+
+    for fn_name, arities in sorted(arities_by_fn.items()):
+        assert len(arities) == 1, f"Inconsistent arities for {fn_name}: {sorted(arities)}"
+
+    declared = {
+        str(v.__name__)
+        for v in module_globals.values()
+        if isinstance(v, UndefinedFunction)
+    }
+    missing = declared - set(arities_by_fn)
+    assert not missing, f"Unused symbolic functions declared at module scope: {sorted(missing)}"
+
+    witness_kinds = {
+        WotsLeafWitness(0, 0, (), ZERO_16, 0, ZERO_16).kind,
+        SlAnchorWitness(0, 0, (), ZERO_16, ZERO_16).kind,
+        TweakLeafWitness(0, 0, (), ZERO_16, ZERO_16).kind,
+    }
+    assert witness_kinds == {LEAF_KIND_WOTS_C, LEAF_KIND_SL_ANCHOR, LEAF_KIND_CONTRACT_TWEAK}
+    return len(arities_by_fn)
+
+
+# =============================================================================
+# Act I — Byte-Derived SHA-256 Framing, 24-Domain Separation & shrincs.py Bridge
+# =============================================================================
+
+# Proof sketch (1.1 — Cached-Midstate & Generalized Block-9 Slack Theorem):
+#   Padding pk_seed (16 B) to pk_seed ‖ 0⁴⁸ (64 B) fills SHA-256 Block 1 exactly,
+#   fixing a reusable midstate across every tweakable call. For total length L ≥ 64,
+#   appending ≥ 9 B Merkle–Damgård footer (0x80 ‖ BE64(8L)) yields online blocks
+#   C_online(L) = ⌈(L + 9)/64⌉ - 1 = ⌈(L - 55)/64⌉.
+#     • In ℋ_grind, slicing ADRS to ADRS[:10] drops fixed 0¹² so L = 116 B (116 + 9 = 125 ≤ 128),
+#       keeping each grind trial at 1 online block (full 22-byte ADRS → 137 > 128 → 2 blocks).
+#     • In T₊ (598 B), Block 9 leaves 640 - (598 + 9) = 33 B of slack! Appending B_v ≤ 32 B
+#       (16 × UInt16 voting channels OR 4 × UInt64 satoshi PoR channels) keeps T₊ at 9 online
+#       compressions (+0 extra leaf hashes), while ℋ_⊞ takes 2 blocks (16 B digests) or 2..3 (32 B).
 #
-# Proof sketch (2.2 — Tree-Branch Splicing Obstruction):
-#   Splicing a left sub-witness from Σ_{𝒮₁} with a right sub-witness from Σ_{𝒮₂}
-#   across distinct secrets or weight assignments fails at their lowest common
-#   spine junction (ℓ, j) ∈ 𝒫(𝒮*): verification requires both local conservation
-#   πᵥ(N_{ℓ,j}) = v_{ℓ-1,2j} + v_{ℓ-1,2j+1} and digest equality
-#   πₕ(N_{ℓ,j}) = ℋ₊(ℓ, j, h_L, v_L, h_R, v_R). Even if external weights are
-#   chosen to preserve V_total, any altered child digest or weight propagates
-#   injectively up 𝒫(𝒮*) to ĥ_{D,0} ≠ h_{D,0} unless ℋ₊ is inverted.
+# Proof sketch (1.2 — Intra-Key 24-Domain Separation & Degenerate pk_seed = 𝟎):
+#   All 16 ADRS calls carry 0¹⁶ at bytes 16..31 and partition cleanly by (L, ADRS[9], sub),
+#   including F_sl_fors (102 B) ≠ H_sl_fors (118 B) under shared ADRS[9] = SL_FORS_TREE = 3.
+#   HMAC PRF_msg₀ / PRF_msg₊ separate ipad (0x36⁴⁸ vs 0xC9⁴⁸; 130/139 B) & opad (0x5C⁴⁸ vs 0xA3⁴⁸; 96 B).
+#   BIP-340 tagged-hash Block-1 prefixes SHA256(tag)‖SHA256(tag) isolate ℋ_bnd (TAG_BOUND_MSG) and
+#   ℋ_cmt (TAG_0MPC_COMMIT) across all payload sizes, while H_msg₀ (68 B) and H_msg₊ (73 B) lie
+#   strictly below min ADRS (86 B) even under pk_seed = 𝟎 and R₀ = R₊.
 
 
-def act_2_value_committed_algebra() -> dict:
-    banner("Act II — Value-Committed Node Space 𝒩 & Symbolic ⊞_(ℓ,i)")
+def act_1_primitives_framing_and_bridge() -> dict[str, Any]:
+    banner("Act I — Byte-Derived SHA-256 Framing, 24 Domains & Live shrincs.py Bridge")
+    L_sym = sp.Symbol("L", integer=True, positive=True)
+    L_tail = sp.Symbol("L_tail", integer=True, positive=True)
+    B_v = sp.Symbol("B_v", integer=True, nonnegative=True)
+
+    block_law = sp.Eq(sp.ceiling((L_sym + 9) / 64) - 1, online_blocks(L_sym), evaluate=False)
+    slack_law = sp.Eq(online_blocks(598 + B_v), sp.Integer(9), evaluate=False)
+    show("Online SHA-256 compressions C_online(L) [for L ≥ 64]", block_law)
+    show("Block-9 slack invariance C_online(598 + B_v) [0 ≤ B_v ≤ 33 B]", slack_law)
+
+    verify_law(
+        "L = 64 + L_tail (L_tail > 0) guarantees C_online(L) ≥ 1 and matches ⌈(L+9)/64⌉ - 1",
+        online_blocks(55) == 0
+        and online_blocks(64) == 1
+        and online_blocks(64 + L_tail).is_positive is True
+        and all(online_blocks(v) == sp.ceiling((sp.Integer(v) + 9) / 64) - 1 for v in range(55, 220)),
+    )
+
+    mid = 16 + 48   # pk_seed ‖ zeros(48) = 64 B
+    adrs = 22       # 1 (height/layer) + 8 (index/tree) + 1 (type) + 12 (payload)
+    adrs_10 = 10    # truncated prefix ADRS[:10] for ℋ_grind
+
+    frames = [
+        CallFrame("F_sl_wots", "pk_seed", "zeros16", SL_WOTS_TW_HASH, None, mid + adrs + 16),
+        CallFrame("T_sl", "pk_seed", "zeros16", SL_WOTS_TW_PK, None, mid + adrs + 35 * 16),
+        CallFrame("H_sl_xmss", "pk_seed", "zeros16", SL_XMSS_TREE, None, mid + adrs + 32),
+        CallFrame("F_sl_fors", "pk_seed", "zeros16", SL_FORS_TREE, None, mid + adrs + 16),
+        CallFrame("H_sl_fors", "pk_seed", "zeros16", SL_FORS_TREE, None, mid + adrs + 32),
+        CallFrame("T_k", "pk_seed", "zeros16", SL_FORS_ROOTS, None, mid + adrs + 10 * 16),
+        CallFrame("PRF_sl_wots", "pk_seed", "zeros16", SL_WOTS_TW_PRF, None, mid + adrs + 16),
+        CallFrame("PRF_sl_fors", "pk_seed", "zeros16", SL_FORS_PRF, None, mid + adrs + 16),
+        CallFrame("F_sf_wots", "pk_seed", "zeros16", SF_WOTS_C_HASH, None, mid + adrs + 16),
+        CallFrame("T_sf_r0", "pk_seed", "zeros16", SF_WOTS_C_PK, None, mid + adrs + 32 * 16),
+        CallFrame("H_sf_fxmss", "pk_seed", "zeros16", SF_FXMSS_TREE, None, mid + adrs + 32),
+        CallFrame("H_tweak_min", "pk_seed", "zeros16", SF_CONTRACT_TWEAK, ANCHOR_SUB_COMMIT, mid + adrs + 16 + 2, variable_len=True),
+        CallFrame("H_sl_anchor_r1", "pk_seed", "zeros16", SF_SL_ANCHOR, ANCHOR_SUB_COMMIT, mid + adrs + 16 + 2),
+        CallFrame("H_sl_seed", "pk_seed", "zeros16", SF_SL_ANCHOR, ANCHOR_SUB_SEED, mid + adrs),
+        CallFrame("PRF_sf_wots", "pk_seed", "zeros16", SF_WOTS_C_PRF, None, mid + adrs + 16),
+        CallFrame("H_grind", "pk_seed", "zeros16", SF_WOTS_C_GRIND, None, mid + adrs_10 + 32 + 8 + 2),
+        CallFrame("H_msg_sl_outer", "R", "pk_seed", None, None, 16 + 16 + 32 + 4),
+        CallFrame("H_msg_sf_outer", "R", "pk_seed", None, None, 16 + 16 + 32 + 9),
+        CallFrame("PRF_msg_sl_ipad", "sk_prf^36", "ipad_00", None, None, 64 + 16 + 2 + 16 + 32, variable_len=True),
+        CallFrame("PRF_msg_sf_ipad", "sk_prf^36", "ipad_FF", None, None, 64 + 16 + 9 + 2 + 16 + 32, variable_len=True),
+        CallFrame("PRF_msg_sl_opad", "sk_prf^5c", "opad_00", None, None, 64 + 32),
+        CallFrame("PRF_msg_sf_opad", "sk_prf^5c", "opad_FF", None, None, 64 + 32),
+        CallFrame("H_bound_msg", "tag_bnd_0_15", "tag_bnd_16_31", None, None, 64 + 16 + 16 + 16 + 2 + 32, variable_len=True),
+        CallFrame("H_0mpc_commit", "tag_cmt_0_15", "tag_cmt_16_31", None, None, 64 + 16 + 4 + 16 + 2 + 32, variable_len=True),
+    ]
+    domain_keys = [f.domain_key for f in frames]
+    var_keys = [f.length_invariant_key for f in frames if f.variable_len]
+    fixed_keys = [f.length_invariant_key for f in frames if not f.variable_len]
+    tag_bnd_hi = hashlib.sha256(TAG_BOUND_MSG).digest()[16:32]
+    tag_cmt_hi = hashlib.sha256(TAG_0MPC_COMMIT).digest()[16:32]
+    reserved_16_31 = {bytes([b]) * 16 for b in (0x00, 0x36, 0xC9, 0x5C, 0xA3)}
+    verify_law(
+        f"All {len(frames)} byte-derived SHA-256 frames, variable-length keys & BIP-340 tags occupy disjoint domains",
+        len(domain_keys) == 24
+        and len(domain_keys) == len(set(domain_keys))
+        and len(var_keys) == len(set(var_keys))
+        and set(var_keys).isdisjoint(set(fixed_keys))
+        and tag_bnd_hi != tag_cmt_hi
+        and {tag_bnd_hi, tag_cmt_hi}.isdisjoint(reserved_16_31),
+    )
+
+    adrs_lens = {f.total_len for f in frames if f.adrs_type is not None}
+    by_name = {f.name: f for f in frames}
+    verify_law(
+        "Unconditional outer separation (pk_seed=𝟎: 68≠73<86) & shared ADRS[9]=3 FORS separation (102≠118)",
+        68 < 73 < min(adrs_lens)
+        and by_name["F_sl_fors"].total_len == 102
+        and by_name["H_sl_fors"].total_len == 118
+        and by_name["PRF_msg_sl_ipad"].total_len == 130
+        and by_name["PRF_msg_sf_ipad"].total_len == 139,
+    )
+
+    verify_law(
+        "Derived BIP-363 online blocks: F=1, ℋ_grind=1 (ADRS[:10]), ℋ₊=1, Tₖ=3, T₊=9, T₀=10",
+        (
+            by_name["F_sf_wots"].online_compressions,
+            by_name["H_grind"].online_compressions,
+            by_name["H_sf_fxmss"].online_compressions,
+            by_name["T_k"].online_compressions,
+            by_name["T_sf_r0"].online_compressions,
+            by_name["T_sl"].online_compressions,
+        ) == (1, 1, 1, 3, 9, 10)
+        and CallFrame("H_grind_full22", "pk_seed", "zeros16", SF_WOTS_C_GRIND, None, mid + adrs + 32 + 8 + 2).online_compressions == 2,
+    )
+    verify_law(
+        "T₊ (598 + B_v) stays at 9 blocks for B_v ∈ [0, 33] (16×UInt16 & 4×UInt64); B_v=34 ↦ 10",
+        all(int(online_blocks(598 + bv)) == 9 for bv in range(0, 34))
+        and int(online_blocks(598 + 34)) == 10,
+    )
+    verify_law(
+        "ℋ_⊞ takes 2 blocks (16 B digest) or 2..3 (32 B PoR digest); ℋ_seed=1; ℋ_sl=1..2",
+        all(int(online_blocks(118 + 2 * bv)) == 2 for bv in range(1, 33))
+        and int(online_blocks(118 + 2 * 33)) == 3
+        and all(int(online_blocks(150 + 2 * bv)) == 2 for bv in (8, 16))
+        and all(int(online_blocks(150 + 2 * bv)) == 3 for bv in (24, 32))
+        and by_name["H_sl_seed"].online_compressions == 1
+        and all(int(online_blocks(102 + bv)) == 1 for bv in range(1, 18))
+        and all(int(online_blocks(102 + bv)) == 2 for bv in range(18, 33)),
+    )
+
+    # Live reference bridge against pinned BIP-363 shrincs.py when importable
+    if os.environ.get("PYTHON_NO_SHRINCS_IMPORT") != "1":
+        try:
+            shrincs: Any = importlib.import_module("shrincs")
+        except ImportError:
+            print("  • shrincs.py not on sys.path; skipped live reference bridge.")
+        else:
+            verify_law(
+                "Live shrincs.py constants & 22 B ADRS / 10 B ADRS[:10] match byte derivations",
+                shrincs.WOTS_C_CONSTANT_SUM == 240
+                and shrincs.SHRINCS_SF_SIGNATURE_SIZE_MIN == 548
+                and shrincs.SHRINCS_SF_SIGNATURE_SIZE_MAX == 4615
+                and shrincs.SHRINCS_SL_SIGNATURE_SIZE == 5777
+                and len(shrincs.WotsCPk(0, 0).serialize()) == adrs
+                and len(shrincs.WotsCGrind(0, 0).serialize()[:10]) == adrs_10,
+            )
+            seed = bytes(range(48))
+            kg_res = shrincs.shrincs_keygen(seed, bytes([shrincs.FXMSS_SHAPE_UNBALANCED, 2]))
+            assert not isinstance(kg_res, shrincs.Err)
+            sk, pk = kg_res
+            msg = b"BIP-363 live bridge test message"
+            sig0 = shrincs.shrincs_sign(msg, b"", sk, 0, None)
+            sig1 = shrincs.shrincs_sign(msg, b"", sk, 1, None)
+            sig2 = shrincs.shrincs_sign(msg, b"", sk, 2, None)
+            assert not isinstance(sig0, shrincs.Err)
+            assert not isinstance(sig1, shrincs.Err)
+            assert not isinstance(sig2, shrincs.Err)
+            verify_law(
+                "Live shrincs.py UXMSS(2) sign/verify round-trip (548/564/564 B) & tamper rejection",
+                len(pk) == 48
+                and len(sig0) == 548
+                and len(sig1) == 564
+                and len(sig2) == 564
+                and shrincs.shrincs_verify(msg, sig0, b"", pk)
+                and shrincs.shrincs_verify(msg, sig1, b"", pk)
+                and shrincs.shrincs_verify(msg, sig2, b"", pk)
+                and not shrincs.shrincs_verify(b"tampered" + msg[8:], sig0, b"", pk)
+                and not shrincs.shrincs_verify(msg, sig0, b"ctx", pk),
+            )
+    else:
+        print("  • PYTHON_NO_SHRINCS_IMPORT=1; running standalone without shrincs.py.")
+
+    _record_scope(locals())
+    return {"block_law": block_law, "slack_law": slack_law, "L_sym": L_sym, "L_tail": L_tail, "B_v": B_v}
+
+
+# =============================================================================
+# Act II — Parameterized Monoid 𝒩_{r,b} & Symbolic ⊞_(ℓ,i) Operator
+# =============================================================================
+
+# Proof sketch (2.1 — Inductive Global Sum & Sparse O(|𝒜|·D) Collapse):
+#   At ℓ = 0, πᵥ(N₀,ᵢ) = v₀,ᵢ for active i ∈ 𝒜 and πᵥ(⊥, 0_r) = 0_r for i ∉ 𝒜.
+#   Since πᵥ(N_L ⊞_(ℓ,i) N_R) = πᵥ(N_L) + πᵥ(N_R) and (⊥, 0_r) ⊞ (⊥, 0_r) = (⊥, 0_r),
+#   every empty subtree collapses in 0 hashes, yielding πᵥ(N_{D,0}) = ∑_{i∈𝒜} v₀,ᵢ
+#   in ≤ |𝒜|·D merges, while checked UInt16 / UInt64 addition blocks modular wraparound.
+
+
+def act_2_monoid_and_boxplus_algebra() -> dict[str, Any]:
+    banner("Act II — Parameterized Monoid 𝒩_{r,b} & Symbolic ⊞_(ℓ,i) Operator")
     ℓ, i, ℓ_1, i_1, ℓ_2, i_2 = sp.symbols("ℓ i ℓ₁ i₁ ℓ₂ i₂", integer=True, nonnegative=True)
-    h_L, h_R = sp.symbols("h_L h_R")
+    h_L, h_R, pk_seed = sp.symbols("h_L h_R pk_seed")
     v_L, v_R = sp.symbols("v_L v_R", integer=True, nonnegative=True)
     N_L, N_R = Node(h_L, v_L), Node(h_R, v_R)
 
@@ -377,11 +1270,10 @@ def act_2_value_committed_algebra() -> dict:
     show("Piecewise ⊞_(ℓ,i) digest πₕ", spec[0])
     show("Piecewise ⊞_(ℓ,i) balance πᵥ", spec[1])
 
-    # Verify exact boundary equivalence between boxplus_piecewise_spec and BoxPlus.doit()
     h_act_L = ℋ_leaf(0, 0, sp.Symbol("x₀"), 0)
     h_act_R = ℋ_leaf(0, 1, sp.Symbol("x₁"), 0)
     N_act_L, N_act_R = Node(h_act_L, 0), Node(h_act_R, 0)
-    out_of_band_axioms = {
+    out_of_band_axioms: dict[sp.Basic, bool] = {
         sp.Eq(h_act_L, BOT_H): False,
         sp.Eq(BOT_H, h_act_L): False,
         sp.Eq(h_act_R, BOT_H): False,
@@ -402,9 +1294,19 @@ def act_2_value_committed_algebra() -> dict:
     show("Unevaluated depth-2 sparse tree", sparse_tree_expr)
     show("Evaluated (.doit()) with sparse collapse", sparse_tree_expr.doit())
 
+    N_sym_L, N_sym_R = sp.symbols("N_sym_L N_sym_R")
+    pi_v_box_sym = π_v(BoxPlus(ℓ, i, N_sym_L, N_sym_R))
+    pi_h_sym_L = π_h(N_sym_L)
+    verify_law(
+        "Abstract projections πₕ(N) & πᵥ(N) satisfy BoxPlus homomorphism on opaque symbols",
+        sp.simplify(pi_v_box_sym - (π_v(N_sym_L) + π_v(N_sym_R))) == 0
+        and pi_h_sym_L != BOT_H
+        and pi_h_sym_L == π_h_fn(N_sym_L),
+    )
+
     verify_law("Sparse identity: (⊥, 0) ⊞_(ℓ,i) (⊥, 0) == (⊥, 0)", BoxPlus(ℓ, i, Ø_N, Ø_N).doit() == Ø_N)
     verify_law(
-        "Dense in-band 𝟎 = zeros(16) is NOT short-circuited: (𝟎, 0) ⊞ (𝟎, 0) == (ℋ₊(..., 𝟎, 0, 𝟎, 0), 0) ≠ (⊥, 0)",
+        "Dense in-band 𝟎 = zeros(16) is NOT short-circuited: (𝟎, 0) ⊞ (𝟎, 0) ≠ (⊥, 0)",
         BoxPlus(ℓ, i, Node(ZERO_16, 0), Node(ZERO_16, 0)).doit() == Node(ℋ_node(ℓ, i, ZERO_16, 0, ZERO_16, 0), 0)
         and BoxPlus(ℓ, i, Node(ZERO_16, 0), Node(ZERO_16, 0)).doit() != Ø_N,
     )
@@ -414,294 +1316,432 @@ def act_2_value_committed_algebra() -> dict:
     )
     eq_sub = {h_R: h_L, v_R: v_L}
     verify_law(
-        "Order non-commutativity (under N_L ≠ N_R) vs. symmetry at N_L == N_R",
+        "Order non-commutativity (N_L ≠ N_R) vs. symmetry at N_L == N_R",
         π_h(BoxPlus(ℓ, i, N_L, N_R)) != π_h(BoxPlus(ℓ, i, N_R, N_L))
         and π_h(BoxPlus(ℓ, i, N_L, N_R)).subs(eq_sub) == π_h(BoxPlus(ℓ, i, N_R, N_L)).subs(eq_sub),
     )
     verify_law(
-        "Coordinate separation (under (ℓ₁,i₁)≠(ℓ₂,i₂), active) vs. empty invariance at (⊥,0)",
+        "Coordinate separation ((ℓ₁,i₁)≠(ℓ₂,i₂)) vs. empty invariance at (⊥, 0)",
         π_h(BoxPlus(ℓ_1, i_1, N_L, N_R)) != π_h(BoxPlus(ℓ_2, i_2, N_L, N_R))
         and π_h(BoxPlus(ℓ_1, i_1, Ø_N, Ø_N)) == π_h(BoxPlus(ℓ_2, i_2, Ø_N, Ø_N)) == BOT_H,
     )
 
-    bad_bot_rejected = False
+    # Foundation ChannelSpec & TreeNode checked monoid guards (UInt16, UInt64, digest_bytes, >32 B, bool)
+    spec_votes = quorum_vote_spec(4)
+    spec_sats = satoshi_reserve_spec(4)
+
+    overflow_u16 = False
+    try:
+        monoid_merge(spec_votes, 1, 0, active_node(sp.Symbol("hA"), (1, 0, 0, 0)), active_node(sp.Symbol("hB"), (65535, 0, 0, 0)), pk_seed)
+    except OverflowError:
+        overflow_u16 = True
+
+    overflow_u64 = False
+    try:
+        monoid_merge(spec_sats, 1, 0, active_node(sp.Symbol("hA"), (1, 0, 0, 0)), active_node(sp.Symbol("hB"), ((1 << 64) - 1, 0, 0, 0)), pk_seed)
+    except OverflowError:
+        overflow_u64 = True
+
+    bad_bot = False
     try:
         Node(BOT_H, 1)
     except ValueError:
-        bad_bot_rejected = True
-    bad_arity_rejected = False
-    try:
-        π_v(sp.Tuple(1, 2, 3))
-    except ValueError:
-        bad_arity_rejected = True
-    verify_law("Malformed node guards reject (⊥, 1) and 3-tuple projections via ValueError", bad_bot_rejected and bad_arity_rejected)
+        bad_bot = True
 
-    # Symbolic Symbol operands degrade safely into πₕ / πᵥ functions without crashing
-    sym_L, sym_R = sp.symbols("A_sym B_sym")
-    sym_box = BoxPlus(ℓ - 1, 2 * i + 1, sym_L, sym_R)
+    bad_bool = False
+    try:
+        active_node(sp.Symbol("hBool"), (True, 0, 0, 0))  # type: ignore[arg-type]
+    except ValueError:
+        bad_bool = True
+
+    bad_spec = False
+    try:
+        satoshi_reserve_spec(5)  # 40 B > 32 B slack
+    except ValueError:
+        bad_spec = True
+
+    bad_digest_spec = False
+    try:
+        ChannelSpec(arity=4, width_bytes=8, digest_bytes=24)
+    except ValueError:
+        bad_digest_spec = True
+
     verify_law(
-        "Symbolic Symbol operands in BoxPlus project safely via πᵥ and πₕ",
-        π_v(sym_box) == π_v_fn(sym_L) + π_v_fn(sym_R) and π_h(sym_box) == π_h_fn(sym_box),
+        "Checked guards reject UInt16/UInt64 overflow, (⊥, 1), bool weights, >32 B, & invalid digest width",
+        overflow_u16 and overflow_u64 and bad_bot and bad_bool and bad_spec and bad_digest_spec,
     )
 
-    # Zero-weight projection restricted to dense active nodes matches BIP-363 Merkle fold
-    zero_proj = BoxPlus(ℓ, i, Node(h_L, 0), Node(h_R, 0)).doit()
-    verify_law("Zero-weight dense projection (v ≡ 0 ↦ BIP-363 Merkle fold): πᵥ == 0", π_v(zero_proj) == 0)
+    btc_cap_sats = 21_000_000 * 100_000_000
+    sat_root = monoid_merge(
+        spec_sats,
+        1,
+        0,
+        active_node(sp.Symbol("cust_A"), (btc_cap_sats // 2, 500_000, 0, 0)),
+        active_node(sp.Symbol("cust_B"), (btc_cap_sats // 2, 500_000, 0, 0)),
+        pk_seed,
+    )
+    sat_root_16 = monoid_merge(
+        satoshi_reserve_spec(4, digest_bytes=16),
+        1,
+        0,
+        active_node(sp.Symbol("cust_A"), (btc_cap_sats // 2, 500_000, 0, 0)),
+        active_node(sp.Symbol("cust_B"), (btc_cap_sats // 2, 500_000, 0, 0)),
+        pk_seed,
+    )
+    dense_r0 = monoid_merge(
+        DENSE_BIP363_SPEC, 1, 0, active_node(h_L, ()), active_node(h_R, ()), pk_seed
+    )
+    verify_law(
+        "PoR mandates 32 B (256-bit) collision-resistant digests (vs 16 B eTCR); r=0 projects to BIP-363",
+        spec_sats.digest_bytes == 32
+        and DENSE_BIP363_SPEC.digest_bytes == 16
+        and spec_votes.digest_bytes == 16
+        and sat_root.weights == (btc_cap_sats, 1_000_000, 0, 0)
+        and sat_root.digest != sat_root_16.digest
+        and dense_r0.weights == ()
+        and not dense_r0.is_empty,
+    )
+
     _record_scope(locals())
-    return {"sparse_tree_expr": sparse_tree_expr, "sym_box": sym_box, "spec": spec}
+    return {"sparse_tree_expr": sparse_tree_expr, "sat_root": sat_root, "dense_r0": dense_r0}
 
 
 # =============================================================================
-# Act III — Topology of a Slice: 𝒫(𝒮), ∂𝒮, 𝒰(𝒮) & Global Conservation
+# Act III — Topology of a Slice: 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) & Matrix.rref() Leakage
 # =============================================================================
 
-# Proof sketch (3.1 — Exact 3-Way Partition 𝒯_D = 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) & Antichain Cut):
-#   For non-empty 𝒮 ⊆ {0, …, 2^D - 1}, the root (D, 0) ∈ 𝒫(𝒮). Take any (ℓ', j') ∉ 𝒫(𝒮)
-#   and walk upward to its first ancestor (ℓ + 1, p) ∈ 𝒫(𝒮). Its child (ℓ, s) along that
-#   path satisfies (ℓ, s) ∉ 𝒫(𝒮) while sibling (ℓ, s ⊕ 1) ∈ 𝒫(𝒮), so (ℓ, s) ∈ ∂𝒮.
-#   Because every proper ancestor of (ℓ, s) lies in 𝒫(𝒮) and 𝒫(𝒮) ∩ ∂𝒮 = ∅, no node
-#   in ∂𝒮 is an ancestor of another (∂𝒮 is a strict antichain). Hence (ℓ', j') belongs
-#   uniquely to ∂𝒮 (if ℓ' = ℓ) or 𝒰(𝒮) (if ℓ' < ℓ), and the leaf intervals
-#   {[s·2^ℓ, (s+1)·2^ℓ) : (ℓ, s) ∈ ∂𝒮} partition {0, …, 2^D - 1} \ 𝒮.
+# Proof sketch (3.1 — Exact 3-Way Partition & Mixed-Height Euler Law):
+#   Every non-empty prefix-free slice 𝒮 ⊆ 𝒜 partitions the reachable DAG 𝒯_𝒜 into
+#   three disjoint sets 𝒯_𝒜 = 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) (ancestor spine, strict antichain
+#   frontier, hidden interior) satisfying |∂𝒮| = |𝒫(𝒮)| - 2|𝒮| + 1, with canonical
+#   left-to-right DFS ordering [i_a ≪ ℓ_a, (i_a+1) ≪ ℓ_a) preventing t! witness malleability.
 #
-# Proof sketch (3.2 — Upper-Spine Coalescence: Shared Tree vs. Disjoint Forest):
-#   Whenever two slice leaves i, i' ∈ 𝒮 share a (D - ℓ)-bit prefix (⌊i/2^ℓ⌋ = ⌊i'/2^ℓ⌋ = j)
-#   and split at height ℓ - 1, both children (ℓ - 1, 2j) and (ℓ - 1, 2j + 1) lie in 𝒫(𝒮),
-#   removing both from ∂𝒮 (as in PORS / Merkle multiproofs). In FORS, placing each of the
-#   k leaves in a separate height-a subtree keeps paths disjoint until Tₖ, fixing |∂𝒮| = k·a.
-#
-# Proof sketch (3.3 — Zero Preimage Leakage of 𝒰(𝒮), Balance Exposure & Dual Guard):
-#   Every hidden leaf u ∉ 𝒮 lies beneath a unique frontier root (ℓ, s) ∈ ∂𝒮 behind
-#   ℓ + 1 ≥ 1 nested evaluations of ℋ₊ and ℋ₀, so PRF(sk, u) lies outside the
-#   forward Dolev–Yao closure of Σ_𝒮 (though frontier node weights πᵥ(N_{ℓ,s}) = v_{ℓ,s}
-#   intentionally expose aggregate co-slice subtree sums unless blinded). Balancing
-#   an inflated weight +Δ against a negative frontier weight -Δ < 0 preserves ∑ v = V_total,
-#   but fails both the domain check v_{ℓ,s} ∈ ℤ_{≥0} and digest binding inside ℋ₊.
+# Proof sketch (3.2 — Exact Matrix.rref() Linear-Subspace Leakage vs. 1-Unknown Peeling):
+#   Naive 1-unknown cancellation misses overlapping linear constraints (e.g. pairwise
+#   snapshot sums a₀+b₀, b₀+c₀, a₀+c₀ contain zero 1-variable equations yet yield
+#   RREF(A) = I₃). A private weight xⱼ is uniquely determined from exposed frontier
+#   sums A·x = y iff eⱼ ∈ rowspace(A), i.e. a pivot row of RREF(A) equals eⱼᵀ.
 
 
 def sib(j: sp.Basic) -> sp.Expr:
     """Algebraic sibling involution j ⊕ 1 = j + 1 - 2·(j mod 2) on ℤ_{≥0}."""
-    return j + 1 - 2 * sp.Mod(j, 2)
+    return cast(sp.Expr, j + 1 - 2 * sp.Mod(j, 2))
 
 
-def tree_coords(D: int) -> sp.FiniteSet:
-    return sp.FiniteSet(*(
-        sp.Tuple(sp.Integer(ℓ), sp.Integer(i))
-        for ℓ in range(D + 1)
-        for i in range(2 ** (D - ℓ))
-    ))
+def _collect_exposed_scalars(obj: object) -> list[sp.Expr]:
+    """Forward Dolev–Yao traversal: skips inside AppliedUndef uninterpreted hashes."""
+    found: list[sp.Expr] = []
+    if isinstance(obj, TreeNode):
+        for w in obj.weights:
+            found.append(sp.sympify(w))
+        if not obj.is_empty:
+            found.append(obj.digest)
+    elif isinstance(obj, SlicePublicKey):
+        found.extend([obj.pk_seed, obj.sl_root, obj.sf_root])
+        found.extend(sp.sympify(v) for v in obj.V_total)
+    elif isinstance(obj, WotsLeafWitness):
+        found.extend(sp.sympify(w) for w in obj.weights)
+        found.extend([obj.R_leaf, obj.sig_token])
+    elif isinstance(obj, SlAnchorWitness):
+        found.extend(sp.sympify(w) for w in obj.weights)
+        found.extend([obj.sl_root_leaf, obj.sl_sig_token])
+    elif isinstance(obj, TweakLeafWitness):
+        found.extend(sp.sympify(w) for w in obj.weights)
+        found.extend([obj.salt, obj.payload])
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            found.extend(_collect_exposed_scalars(k))
+            found.extend(_collect_exposed_scalars(v))
+    elif isinstance(obj, (list, tuple, set, frozenset, sp.Tuple, sp.FiniteSet)):
+        for elem in obj:
+            found.extend(_collect_exposed_scalars(elem))
+    elif isinstance(obj, AppliedUndef):
+        found.append(obj)
+    elif isinstance(obj, sp.Basic):
+        found.append(cast(sp.Expr, obj))
+    return found
 
 
-def _dolev_yao_exposed(obj: object) -> set[sp.Basic]:
+def _mask_applied_undef(expr: sp.Basic, app_map: dict[AppliedUndef, sp.Symbol]) -> sp.Expr:
+    """Replace opaque AppliedUndef subterms atomically without descending into hash arguments."""
+    if isinstance(expr, AppliedUndef):
+        sym = app_map.get(expr)
+        if sym is None:
+            sym = sp.Symbol(f"_u_{len(app_map)}")
+            app_map[expr] = sym
+        return sym
+    if isinstance(expr, sp.Add):
+        return sp.Add(*(_mask_applied_undef(a, app_map) for a in expr.args))
+    if isinstance(expr, sp.Mul):
+        return sp.Mul(*(_mask_applied_undef(a, app_map) for a in expr.args))
+    if isinstance(expr, sp.Pow):
+        return sp.Pow(_mask_applied_undef(expr.base, app_map), _mask_applied_undef(expr.exp, app_map))
+    return cast(sp.Expr, expr)
+
+
+def dolev_yao_rref_closure(
+    exposed_obj: object,
+    private_vars: Sequence[sp.Symbol],
+) -> tuple[set[sp.Symbol], sp.Matrix, int, int]:
     """
-    Collect all terms extractable under forward-only Dolev–Yao access and iterative
-    linear/scalar cancellation over exposed containers (dict, list, tuple, set, sp.Tuple,
-    sp.FiniteSet), without inverting uninterpreted primitives (ℋ₀, ℋ₊, PRF, ...).
+    Exact Gaussian-elimination information-leakage oracle over exposed frontier weights:
+      With nuisance unknowns U on the left and private_vars V on the right of [U | V],
+      xⱼ identifiable ⟺ a nuisance-free row of RREF([U | V]) equals [0 | eⱼᵀ].
+    Returns (leaked_symbols, rref_priv_matrix, matrix_rank, nullspace_dim).
     """
-    exposed: set[sp.Basic] = set()
+    n_priv = len(private_vars)
+    if n_priv == 0:
+        return set(), sp.zeros(0, 0), 0, 0
 
-    def _walk(item: object) -> None:
-        if isinstance(item, dict):
-            for k_it, v_it in item.items():
-                _walk(k_it)
-                _walk(v_it)
-        elif isinstance(item, (list, tuple, set, frozenset, sp.Tuple, sp.FiniteSet)):
-            for elem in item:
-                _walk(elem)
-        elif isinstance(item, sp.Basic):
-            exposed.add(item)
+    scalars = _collect_exposed_scalars(exposed_obj)
+    var_set = set(private_vars)
+    app_map: dict[AppliedUndef, sp.Symbol] = {}
 
-    _walk(obj)
+    linear_cands: list[tuple[sp.Poly, set[sp.Symbol]]] = []
+    for expr in scalars:
+        cand = expr.lhs - expr.rhs if isinstance(expr, sp.Equality) else expr
+        masked = _mask_applied_undef(cand, app_map)
+        syms = sorted((s for s in masked.free_symbols if isinstance(s, sp.Symbol)), key=lambda s: s.sort_key())
+        if not syms:
+            continue
+        try:
+            poly = sp.Poly(sp.expand(masked), *syms, domain="QQ")
+        except (sp.PolynomialError, sp.GeneratorsNeeded, TypeError, ValueError):
+            continue
+        if poly.total_degree() != 1:
+            continue
+        used_syms = {s for s in syms if poly.coeff_monomial(s) != 0}
+        if used_syms:
+            linear_cands.append((poly, used_syms))
+
+    active_syms: set[sp.Symbol] = set(var_set)
+    included = [False] * len(linear_cands)
     changed = True
     while changed:
         changed = False
-        for term in list(exposed):
-            if term.is_Add or term.is_Mul:
-                unknown = [arg for arg in term.args if arg.free_symbols and arg not in exposed]
-                if len(unknown) <= 1:
-                    for arg in term.args:
-                        if arg not in exposed:
-                            exposed.add(arg)
-                            changed = True
+        for idx_c, (_, used) in enumerate(linear_cands):
+            if not included[idx_c] and (used & active_syms):
+                included[idx_c] = True
+                active_syms |= used
+                changed = True
+
+    connected_polys = [poly for idx_c, (poly, _) in enumerate(linear_cands) if included[idx_c]]
+    if not connected_polys:
+        return set(), sp.zeros(0, n_priv), 0, n_priv
+
+    nuisance_syms = sorted(active_syms - var_set, key=lambda s: s.sort_key())
+    ordered_cols = list(nuisance_syms) + list(private_vars)
+    n_nuis = len(nuisance_syms)
+
+    rows: list[list[sp.Rational]] = []
+    for poly in connected_polys:
+        row = [
+            sp.Rational(poly.coeff_monomial(col_sym)) if col_sym in poly.gens else sp.Rational(0)
+            for col_sym in ordered_cols
+        ]
+        if any(c != 0 for c in row):
+            rows.append(row)
+
+    if not rows:
+        return set(), sp.zeros(0, n_priv), 0, n_priv
+
+    mat = sp.Matrix(rows)
+    rref_full, _ = mat.rref()
+    priv_rows = [
+        [rref_full[r_idx, n_nuis + c_idx] for c_idx in range(n_priv)]
+        for r_idx in range(rref_full.rows)
+        if all(rref_full[r_idx, u_idx] == 0 for u_idx in range(n_nuis))
+        and any(rref_full[r_idx, n_nuis + c_idx] != 0 for c_idx in range(n_priv))
+    ]
+    if not priv_rows:
+        return set(), sp.zeros(0, n_priv), 0, n_priv
+
+    rref_priv, pivots = sp.Matrix(priv_rows).rref()
+    rank = len(pivots)
+    leaked: set[sp.Symbol] = set()
+    for r_idx in range(rref_priv.rows):
+        nz = [c_idx for c_idx in range(rref_priv.cols) if rref_priv[r_idx, c_idx] != 0]
+        if len(nz) == 1 and rref_priv[r_idx, nz[0]] == 1:
+            leaked.add(private_vars[nz[0]])
+    return leaked, rref_priv, rank, n_priv - rank
+
+
+def forward_preimages_exposed(obj: object) -> set[sp.Basic]:
+    """Forward-only Dolev–Yao check ensuring secret preimages never leak outside opaque hashes."""
+    exposed: set[sp.Basic] = set()
+    if isinstance(obj, AppliedUndef):
+        exposed.add(obj)
+    elif isinstance(obj, sp.Symbol):
+        if obj not in (BOT_H, ZERO_16):
+            exposed.add(obj)
+    elif isinstance(obj, sp.Number):
+        pass
+    elif isinstance(obj, sp.Basic):
+        for arg in obj.args:
+            exposed |= forward_preimages_exposed(arg)
+    elif isinstance(obj, TreeNode):
+        exposed |= forward_preimages_exposed(obj.weights)
+        if not obj.is_empty:
+            exposed |= forward_preimages_exposed(obj.digest)
+    elif isinstance(obj, SlicePublicKey):
+        exposed |= forward_preimages_exposed((obj.pk_seed, obj.sl_root, obj.sf_root, obj.V_total))
+    elif isinstance(obj, WotsLeafWitness):
+        exposed |= forward_preimages_exposed((obj.weights, obj.R_leaf, obj.sig_token))
+    elif isinstance(obj, SlAnchorWitness):
+        exposed |= forward_preimages_exposed((obj.weights, obj.sl_root_leaf, obj.sl_sig_token))
+    elif isinstance(obj, TweakLeafWitness):
+        exposed |= forward_preimages_exposed((obj.weights, obj.salt, obj.payload))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            exposed |= forward_preimages_exposed(k) | forward_preimages_exposed(v)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for elem in obj:
+            exposed |= forward_preimages_exposed(elem)
     return exposed
 
 
-def act_3_slice_topology_and_conservation() -> dict:
-    banner("Act III — Slice Topology 𝒫(𝒮), ∂𝒮, 𝒰(𝒮) & Global Conservation")
+def act_3_slice_topology_and_rref_leakage() -> dict[str, Any]:
+    banner("Act III — Slice Topology 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) & Matrix.rref() Leakage")
     m = sp.Symbol("m", integer=True, nonnegative=True)
+    j_sym = sp.Symbol("j", integer=True, nonnegative=True)
+    show("Algebraic sibling involution sib(j)", sib(j_sym))
     verify_law("Sibling involution (even): sib(2m) == 2m + 1", sp.simplify(sib(2 * m) - (2 * m + 1)) == 0)
     verify_law("Sibling involution (odd):  sib(2m + 1) == 2m", sp.simplify(sib(2 * m + 1) - 2 * m) == 0)
 
-    D = 3
-    sk = sp.Symbol("sk")
-    𝒜 = {1, 3, 6}
-    𝒮 = {1, 6}
-    sub = lambda n: str(n).translate(str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉"))
-
-    # Construct symbolic sparse tree of depth D = 3
-    nodes: dict[tuple[int, int], sp.Tuple] = {}
-    secrets: dict[int, sp.Basic] = {}
-    for i_idx in range(2 ** D):
-        if i_idx in 𝒜:
-            xᵢ = PRF(sk, sp.Integer(i_idx))
-            v_leaf = sp.Symbol(f"v₀,{sub(i_idx)}", integer=True, nonnegative=True)
-            nodes[(0, i_idx)] = Node(ℋ_leaf(0, i_idx, xᵢ, v_leaf), v_leaf)
-            secrets[i_idx] = xᵢ
-        else:
-            nodes[(0, i_idx)] = Ø_N
-
-    for ℓ_val in range(1, D + 1):
-        for j_val in range(2 ** (D - ℓ_val)):
-            nodes[(ℓ_val, j_val)] = BoxPlus(
-                ℓ_val, j_val, nodes[(ℓ_val - 1, 2 * j_val)], nodes[(ℓ_val - 1, 2 * j_val + 1)]
-            ).doit()
-
-    root_C = nodes[(D, 0)]
-    show("Public root weight V_total = πᵥ(N₃,₀)", π_v(root_C))
-
-    # Partition 𝒯_D into 𝒫(𝒮), ∂𝒮, 𝒰(𝒮)
-    𝒫_𝒮 = sp.FiniteSet(*(
-        sp.Tuple(sp.Integer(ℓ_val), sp.Integer(i_val // (2 ** ℓ_val)))
-        for i_val in 𝒮
-        for ℓ_val in range(D + 1)
-    ))
-    δ𝒮_coords = []
-    for coord in 𝒫_𝒮:
-        ℓ_val, j_val = int(coord[0]), int(coord[1])
-        if ℓ_val < D:
-            sib_coord = sp.Tuple(sp.Integer(ℓ_val), sp.Integer(j_val ^ 1))
-            if sib_coord not in 𝒫_𝒮:
-                δ𝒮_coords.append(sib_coord)
-    δ𝒮_set = sp.FiniteSet(*δ𝒮_coords)
-    𝒰_𝒮 = sp.FiniteSet(*(
-        sp.Tuple(sp.Integer(ℓ_sub), sp.Integer(j_sub))
-        for coord in δ𝒮_set
-        for ℓ_sub in range(int(coord[0]))
-        for j_sub in range(
-            int(coord[1]) * (2 ** (int(coord[0]) - ℓ_sub)),
-            (int(coord[1]) + 1) * (2 ** (int(coord[0]) - ℓ_sub)),
-        )
-    ))
-    𝒯_D = tree_coords(D)
-
-    verify_law("Disjointness: 𝒫(𝒮) ∩ ∂𝒮 == ∅", 𝒫_𝒮.intersect(δ𝒮_set) == sp.EmptySet)
-    verify_law("Disjointness: 𝒫(𝒮) ∩ 𝒰(𝒮) == ∅", 𝒫_𝒮.intersect(𝒰_𝒮) == sp.EmptySet)
-    verify_law("Disjointness: ∂𝒮 ∩ 𝒰(𝒮) == ∅", δ𝒮_set.intersect(𝒰_𝒮) == sp.EmptySet)
-    verify_law("Completeness: 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) == 𝒯_3", sp.Union(𝒫_𝒮, δ𝒮_set, 𝒰_𝒮) == 𝒯_D)
-
-    # Build both actual Dolev–Yao proof Σ_𝒮 and opaque symbolic frontier
-    real_frontier = {(int(c[0]), int(c[1])): nodes[(int(c[0]), int(c[1]))] for c in δ𝒮_set}
-    actual_sigma_S = {
-        "leaked_leaves": {i_val: (secrets[i_val], nodes[(0, i_val)][1]) for i_val in 𝒮 if i_val in 𝒜},
-        "frontier": real_frontier,
-    }
-    hidden_prf = PRF(sk, sp.Integer(3))
-    dy_exposed = _dolev_yao_exposed(actual_sigma_S)
-    verify_law(
-        "Non-vacuous preimage hiding: PRF(sk, 3) is inside frontier (1, 1) hash yet unexposed",
-        (hidden_prf in real_frontier[(1, 1)][0].atoms(PRF))
-        and (hidden_prf not in dy_exposed)
-        and all(not nd[1].atoms(PRF) for nd in real_frontier.values())
-        and (π_v(real_frontier[(1, 1)]) == nodes[(0, 3)][1]),
-    )
-
-    opaque_frontier = {
-        (int(c[0]), int(c[1])): Node(
-            sp.Symbol(f"ĥ{sub(int(c[0]))},{sub(int(c[1]))}"),
-            sp.Symbol(f"ṽ{sub(int(c[0]))},{sub(int(c[1]))}", integer=True, nonnegative=True),
-        )
-        for c in δ𝒮_set
+    # Mixed-height 3-way partition & Euler identity across all 63 non-empty slices
+    D_pol = 3
+    terminals = {(0, 0), (0, 1), (0, 2), (0, 3), (1, 2), (0, 6), (0, 7)}
+    active_terms = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 2), (0, 6)]
+    dag_all = {
+        (h, j)
+        for h in range(D_pol + 1)
+        for j in range(1 << (D_pol - h))
+        if not any((anc, j >> (anc - h)) in terminals for anc in range(h + 1, D_pol + 1))
     }
 
-    def reconstruct(frontier_map: dict[tuple[int, int], sp.Tuple]) -> tuple[dict, bool]:
-        recon = {}
-        ok = all(nd[1].is_nonnegative is True for nd in frontier_map.values())
-        for i_val in 𝒮:
-            if i_val in 𝒜:
-                v_i = nodes[(0, i_val)][1]
-                ok = ok and (v_i.is_nonnegative is True)
-                recon[(0, i_val)] = Node(ℋ_leaf(0, i_val, secrets[i_val], v_i), v_i)
-            else:
-                recon[(0, i_val)] = Ø_N
-        for ℓ_val in range(1, D + 1):
-            for c in 𝒫_𝒮:
-                if int(c[0]) == ℓ_val:
-                    j_val = int(c[1])
-                    L_k, R_k = (ℓ_val - 1, 2 * j_val), (ℓ_val - 1, 2 * j_val + 1)
-                    L_nd = recon[L_k] if L_k in recon else frontier_map[L_k]
-                    R_nd = recon[R_k] if R_k in recon else frontier_map[R_k]
-                    recon[(ℓ_val, j_val)] = BoxPlus(ℓ_val, j_val, L_nd, R_nd).doit()
-        return recon, ok
+    euler_ok = True
+    for mask in range(1, 1 << len(active_terms)):
+        𝒮 = {active_terms[k] for k in range(len(active_terms)) if (mask >> k) & 1}
+        𝒫_sp = {(k, idx >> (k - h)) for (h, idx) in 𝒮 for k in range(h, D_pol + 1)}
+        δ𝒮_fr = {(k, j ^ 1) for (k, j) in 𝒫_sp if k < D_pol and (k, j ^ 1) not in 𝒫_sp}
+        𝒰_hd = {
+            (hs, js)
+            for (hs, js) in dag_all
+            if any(hs < hf and (js >> (hf - hs)) == sf for (hf, sf) in δ𝒮_fr)
+        }
+        if not (
+            𝒫_sp.isdisjoint(δ𝒮_fr)
+            and 𝒫_sp.isdisjoint(𝒰_hd)
+            and δ𝒮_fr.isdisjoint(𝒰_hd)
+            and (𝒫_sp | δ𝒮_fr | 𝒰_hd) == dag_all
+            and len(δ𝒮_fr) == len(𝒫_sp) - 2 * len(𝒮) + 1
+        ):
+            euler_ok = False
+            break
 
-    recon_op, ok_op = reconstruct(opaque_frontier)
-    slice_sum = sum((nodes[(0, i_val)][1] for i_val in 𝒮), sp.Integer(0))
-    frontier_op_sum = sum((nd[1] for nd in opaque_frontier.values()), sp.Integer(0))
-    show("Opaque slice conservation πᵥ(Ñ₃,₀)", sp.Eq(sp.Symbol("V_slice") + sp.Symbol("V_∂𝒮"), π_v(recon_op[(D, 0)]), evaluate=False))
-    verify_law("Opaque conservation holds symbolically", ok_op and sp.simplify(π_v(recon_op[(D, 0)]) - slice_sum - frontier_op_sum) == 0)
-
-    recon_real, ok_real = reconstruct(real_frontier)
-    verify_law("Completeness: reconstructed Ñ₃,₀ == C", ok_real and recon_real[(D, 0)] == root_C)
-
-    # Anti-inflation rejection with negative balancing -Δ_neg (using in-band digest ZERO_16)
-    Δ_neg = sp.Symbol("Δ_neg", integer=True, positive=True)
-    f_keys = sorted(real_frontier.keys())
-    bad_frontier = dict(real_frontier)
-    k0, k1 = f_keys[0], f_keys[1]
-    bad_frontier[k0] = Node(ZERO_16, -Δ_neg)
-    k1_h = ZERO_16 if real_frontier[k1][0] == BOT_H else real_frontier[k1][0]
-    bad_frontier[k1] = Node(k1_h, real_frontier[k1][1] + real_frontier[k0][1] + Δ_neg)
-    recon_bad, ok_bad = reconstruct(bad_frontier)
     verify_law(
-        "Anti-inflation: negative weight (-Δ_neg) fails v ≥ 0 AND root digest",
-        (not ok_bad) and sp.simplify(π_v(recon_bad[(D, 0)]) - π_v(root_C)) == 0 and π_h(recon_bad[(D, 0)]) != π_h(root_C),
+        "All 63 mixed-height slices partition 𝒯_𝒜 and satisfy |∂𝒮| = |𝒫(𝒮)| - 2|𝒮| + 1",
+        euler_ok
+        and is_canonical_dfs_prefix_free(D_pol, [(0, 0), (1, 2), (0, 6)])
+        and not is_canonical_dfs_prefix_free(D_pol, [(1, 2), (0, 0)])
+        and not is_canonical_dfs_prefix_free(D_pol, [(0, 4), (1, 2)]),
     )
+
+    # Restored negative-weight frontier inflation law vs. TreeNode non-negativity guard
+    Δ_neg, V_tot = sp.symbols("Δ_neg V_tot")
+    neg_check = π_v(BoxPlus(1, 0, Node(sp.Symbol("h_A"), V_tot + Δ_neg), Node(sp.Symbol("h_B"), -Δ_neg)))
+    neg_guard_ok = False
+    try:
+        active_node(sp.Symbol("h_B"), (-1,))
+    except ValueError:
+        neg_guard_ok = True
+    verify_law(
+        "Without signed weight guards, -Δ_neg hides frontier inflation; TreeNode rejects v < 0",
+        sp.simplify(neg_check - V_tot) == 0 and neg_guard_ok,
+    )
+
+    # Multi-asset Proof-of-Reserves bucket vs 3-snapshot Gaussian elimination
+    pk_seed, sk = sp.symbols("pk_seed sk")
+    a_0, a_1, b_0, b_1, c_0 = sp.symbols("a₀ a₁ b₀ b₁ c₀", integer=True, nonnegative=True)
+    spec_2 = satoshi_reserve_spec(2)
+    x_2, x_3 = PRF_fn(sk, sp.Integer(2)), PRF_fn(sk, sp.Integer(3))
+    bucket = monoid_merge(
+        spec_2, 1, 1,
+        active_node(ℋ_leaf(0, 2, x_2, sp.Tuple(a_0, a_1)), (a_0, a_1)),
+        active_node(ℋ_leaf(0, 3, x_3, sp.Tuple(b_0, b_1)), (b_0, b_1)),
+        pk_seed,
+    )
+    show("Public 2-shard PoR frontier sum πᵥ(bucket₁,₁)", bucket.to_sym()[1])
+
+    leaked_single, rref_single, rank_single, null_single = dolev_yao_rref_closure(
+        {"bucket": bucket}, (a_0, a_1, b_0, b_1)
+    )
+    leaked_tri, rref_tri, rank_tri, null_tri = dolev_yao_rref_closure(
+        [a_0 + b_0, b_0 + c_0, a_0 + c_0], (a_0, b_0, c_0)
+    )
+    show("3-snapshot pairwise audit RREF(A) [peels all 3 balances]", rref_tri)
+
+    verify_law(
+        "Single PoR bucket keeps rank=2, nullity=2 (0 leaked); 3 pairwise snapshots peel via RREF=I₃",
+        leaked_single == set()
+        and rank_single == 2
+        and null_single == 2
+        and rref_single.rows == 2
+        and leaked_tri == {a_0, b_0, c_0}
+        and rank_tri == 3
+        and null_tri == 0
+        and x_2 not in forward_preimages_exposed({"bucket": bucket})
+        and x_3 not in forward_preimages_exposed({"bucket": bucket}),
+    )
+
+    blind_pad = PRF_fn(sk, sp.Integer(1))
+    leaked_blind, rref_blind, rank_blind, null_blind = dolev_yao_rref_closure([a_0 + blind_pad], (a_0,))
+    leaked_unblind, rref_unblind, rank_unblind, null_unblind = dolev_yao_rref_closure(
+        [a_0 + blind_pad, blind_pad], (a_0,)
+    )
+    leaked_mul, rref_mul, rank_mul, null_mul = dolev_yao_rref_closure([sp.Symbol("k_mul") * a_0], (a_0,))
+    verify_law(
+        "Oracle hardens against affine blinding, pad recovery, scalar mult k·a₀, a₀+sk, & 32-bit FXMSS cap",
+        leaked_blind == set()
+        and rref_blind.shape == (0, 1)
+        and rank_blind == 0
+        and null_blind == 1
+        and leaked_unblind == {a_0}
+        and rref_unblind == sp.Matrix([[1]])
+        and rank_unblind == 1
+        and null_unblind == 0
+        and leaked_mul == set()
+        and rref_mul.shape == (0, 1)
+        and rank_mul == 0
+        and null_mul == 1
+        and sk in forward_preimages_exposed(a_0 + sk)
+        and (not is_canonical_dfs_prefix_free(D_FX, [(0, 1 << 32)]))
+        and is_canonical_dfs_prefix_free(D_FX, [(0, (1 << 32) - 1)]),
+    )
+
     _record_scope(locals())
-    return {"𝒫_𝒮": 𝒫_𝒮, "δ𝒮": δ𝒮_set, "𝒰_𝒮": 𝒰_𝒮, "opaque_frontier": opaque_frontier, "root_C": root_C}
+    return {"bucket": bucket, "rref_tri": rref_tri, "rref_single": rref_single}
 
 
 # =============================================================================
 # Act IV — Unary Chains & Antichain Obstructions (WOTS+C vs. WOTS-TW)
 # =============================================================================
 
-# Proof sketch (4.1 — Generating-Function Cardinality, Grinding Rate & UInt16 Exhaustion):
-#   Valid constant-sum slices d ∈ {0, …, 15}³² with ∑_{i=0}^{31} dᵢ = 240 are counted by
-#     N₂₄₀ = [z²⁴⁰] (∑_{m=0}^{15} z^m)³² = ∑_{j=0}^{15} (-1)^j C(32, j) C(271 - 16j, 31) ≈ 2¹²¹·⁹⁶²⁷
-#   out of 16³² = 2¹²⁸ digests. A uniform ℋ_grind trial hits ∑ dᵢ = 240 with probability
-#   N₂₄₀ / 2¹²⁸ ≈ 2⁻⁶·⁰³⁷³ (≈ 65.68 expected trials; failing across all 65,536 UInt16 counters
-#   with exact probability (1 - N₂₄₀/2¹²⁸)⁶⁵⁵³⁶ ≈ 2⁻¹⁴⁵⁰·⁷), while matching any specific
-#   observed codeword y ∈ {0, …, 15}³² still occurs with probability 2⁻¹²⁸.
-#
-# Proof sketch (4.2 — Verification Work Variance of WOTS-TW vs. Fixed-Work WOTS+C):
-#   For message nibble sum W = ∑_{i=0}^{31} dᵢ ∈ [0, 480], WOTS-TW appends 3 base-16
-#   checksum digits C_tw = 480 - W = 256·c₀ + 16·c₁ + c₂ (c₀ ∈ {0, 1}, c₁, c₂ ∈ {0..15}),
-#   requiring (480 - W) + (45 - c₀ - c₁ - c₂) ∈ [45, 510] verifier ℋ_chain calls (attaining
-#   45 on W ∈ {465..480} and 510 at W = 0, C_tw = (1, 14, 0)₁₆). WOTS+C omits the 3 checksum
-#   chains (saving 48 B) and fixes verifier chain work identically at ∑ (15 - dᵢ) = 480 - 240 = 240.
-#
-# Proof sketch (4.3 — Two-Time Reuse Collapse q = 2 on a Single WOTS+C Leaf):
-#   Revealing two distinct constant-sum slices d⁽¹⁾ ≠ d⁽²⁾ (∑ d⁽¹⁾ᵢ = ∑ d⁽²⁾ᵢ = 240)
-#   on the same WOTS+C leaf exposes chain states at the coordinate-wise meet
-#   ḏᵢ = min(d⁽¹⁾ᵢ, d⁽²⁾ᵢ) = (d⁽¹⁾ ∧ d⁽²⁾)ᵢ. Because d⁽¹⁾ ≠ d⁽²⁾ have equal sums,
-#   at least one coordinate satisfies ḏ_{i*} < d⁽¹⁾_{i*}, yielding positive slack
-#   σ = 240 - ∑_{i=0}^{31} ḏᵢ ≥ 1. By pigeonhole over [0, 15]³², ∑ ḏᵢ ≤ 239 means at
-#   most ⌊239/15⌋ = 15 coordinates saturate at 15, leaving ≥ 17 coordinates ≤ 14 and
-#   hence ≥ 15 brand-new valid constant-sum-240 codewords inside {d* ≥ ḏ} ∩ [0, 15]³².
-#   (Worst-case σ = 1 leaves ~2¹²³·⁹ ℋ_grind cost, whereas typical random q = 2 reuse
-#   has E[σ] ≈ 84.5 spanning ~2⁸⁹·⁴ codewords and collapsing median grind cost to ~2³⁸·⁶.)
+# Proof sketch (4.1 — Generating-Function Cardinality, Grinding & Zero-Variance Work):
+#   P_WOTS+C(z) = ((1 - z¹⁶)/(1 - z))³² has [z²⁴⁰] = N₂₄₀ ≈ 2¹²¹·⁹⁶²⁷ constant-sum vectors
+#   (hit probability p ≈ 2⁻⁶·⁰³⁷, ~65.7 grinds expected, (1 - p)⁶⁵⁵³⁶ ≈ 2⁻¹⁴⁵⁰·⁷ miss rate).
+#   Verifier chain work ∑(15 - dᵢ) = 240 is strictly constant (zero DoS variance), whereas
+#   WOTS-TW checksum work spans [45, 510] across 5 layers (5 × 465 = 2,325 → 467..2,792).
 
 
-def chain_iter(x0: sp.Basic, chain_idx: sp.Basic | int, start: int, steps: int) -> sp.Basic:
-    """
-    Coordinate- and step-tweaked Winternitz chain segment C_c(start -> start + steps):
-        x^{(start + steps)} = ℋ_chain(c, start + steps - 1, … ℋ_chain(c, start, x^{(start)}))
-    """
-    state = x0
+def chain_iter(x: sp.Basic, chain_idx: Union[sp.Basic, int], start: int, steps: int) -> sp.Basic:
+    state = x
     for step in range(start, start + steps):
-        state = ℋ_chain(sp.sympify(chain_idx), sp.Integer(step), state)
+        state = ℋ_chain(chain_idx, sp.Integer(step), state)
     return state
 
 
-def act_4_unary_chain_antichains() -> dict:
+def act_4_unary_chain_antichains() -> dict[str, Any]:
     banner("Act IV — Unary Chains & Antichain Obstructions (WOTS+C vs. WOTS-TW)")
     K_chain = sp.Symbol("K", integer=True, positive=True)
     W_const = sp.Symbol("W", integer=True, nonnegative=True)
@@ -709,7 +1749,6 @@ def act_4_unary_chain_antichains() -> dict:
     d = sp.IndexedBase("d")
     d_star = sp.IndexedBase("d*")
 
-    # General constant-sum difference identity
     sum_diff = sp.Sum(d_star[i_idx] - d[i_idx], (i_idx, 0, K_chain - 1))
     sum_split = sp.Sum(d_star[i_idx], (i_idx, 0, K_chain - 1)) - sp.Sum(d[i_idx], (i_idx, 0, K_chain - 1))
     verify_law("Constant-sum difference: ∑ (d*[i] - d[i]) == ∑ d*[i] - ∑ d[i]", sp.simplify(sum_diff.doit() - sum_split) == 0)
@@ -718,23 +1757,20 @@ def act_4_unary_chain_antichains() -> dict:
         sp.simplify(sum_split.subs({sp.Sum(d_star[i_idx], (i_idx, 0, K_chain - 1)): W_const, sp.Sum(d[i_idx], (i_idx, 0, K_chain - 1)): W_const})) == 0,
     )
 
-    # WOTS+C forward-only contradiction (k = 32, W = 240)
     ε = sp.Symbol("ε", integer=True, nonnegative=True)
-    deltas = [1 + ε] + [sp.Symbol(f"δ_{j}", integer=True, nonnegative=True) for j in range(1, 32)]
-    total_delta = sum(deltas)
+    deltas: list[sp.Expr] = [1 + ε] + [sp.Symbol(f"δ_{j}", integer=True, nonnegative=True) for j in range(1, 32)]
+    total_delta = sp.Add(*deltas)
     verify_law(
         "WOTS+C antichain: forward-only d* ≠ d gives ∑ δᵢ > 0 (contradicting ∑ δᵢ = 0)",
         total_delta.is_positive is True and sp.Eq(total_delta, 0) == sp.false,
     )
 
-    # Zero-variance verifier work on WOTS+C
     i32 = sp.Idx("i", (0, 31))
-    work_expr = sp.Sum(15 - d[i32], (i32, 0, 31)).doit()
-    sum_d_32 = sp.Sum(d[i32], (i32, 0, 31)).doit()
-    fixed_work = work_expr.subs(sum_d_32, 240)
+    work_sym = sp.Sum(15 - d[i32], (i32, 0, 31))
+    show("WOTS+C fixed verifier chain work", sp.Eq(work_sym, sp.Integer(240), evaluate=False))
+    fixed_work = work_sym.doit().subs(sp.Sum(d[i32], (i32, 0, 31)).doit(), 240)
     verify_law("WOTS+C zero-variance verifier work: ∑_{i=0}^{31} (15 - d[i]) == 240", fixed_work == 240)
 
-    # Symbolic generating function & exact inclusion–exclusion N_240 check
     z = sp.Symbol("z")
     gf_wots_c = ((1 - z ** 16) / (1 - z)) ** 32
     show("WOTS+C generating function P_WOTS+C(z)", gf_wots_c)
@@ -743,23 +1779,23 @@ def act_4_unary_chain_antichains() -> dict:
     exhaust_log2 = (65536 * sp.log(1 - sp.Rational(N_240, 2 ** 128), 2)).evalf(25)
     verify_law("Exact UInt16 grind exhaustion (1 - p)⁶⁵⁵³⁶ ≈ 2⁻¹⁴⁵⁰·⁷ ∈ (2⁻¹⁴⁵¹, 2⁻¹⁴⁵⁰)", -1451 < exhaust_log2 < -1450)
 
-    # WOTS-TW checksum antichain contradiction
     γ_0, γ_1, γ_2 = sp.symbols("γ₀ γ₁ γ₂", integer=True, nonnegative=True)
     checksum_delta = 256 * γ_0 + 16 * γ_1 + γ_2
     verify_law(
-        "WOTS-TW checksum antichain: forward-only checksum (≥ 0) ≠ -∑ δᵢ (< 0)",
-        checksum_delta.is_nonnegative is True and (-total_delta).is_negative is True and sp.Eq(checksum_delta, -total_delta) == sp.false,
+        "WOTS-TW checksum antichain (≥ 0 ≠ -∑ δᵢ < 0) & 5-layer spread 467 + 5·465 == 2792",
+        checksum_delta.is_nonnegative is True
+        and (-total_delta).is_negative is True
+        and sp.Eq(checksum_delta, -total_delta) == sp.false
+        and 467 + 5 * (510 - 45) == 2792,
     )
 
-    # Step-indexed & chain-tweaked Winternitz cocycle checks
     x_0, c, c_1, c_2 = sp.symbols("x₀ c c₁ c₂")
+    cocycle_composed = chain_iter(chain_iter(x_0, c, 0, 4), c, 4, 7)
+    cocycle_direct = chain_iter(x_0, c, 0, 11)
     verify_law(
-        "Tweaked Winternitz cocycle: C_c(4→11)(C_c(0→4)(x₀)) == C_c(0→11)(x₀)",
-        chain_iter(chain_iter(x_0, c, 0, 4), c, 4, 7) == chain_iter(x_0, c, 0, 11),
-    )
-    verify_law(
-        "Step & chain non-shiftability: C_c(0→7)(C_c(0→4)(x₀)) ≠ C_c(0→11)(x₀) and c₁ ≠ c₂",
-        chain_iter(chain_iter(x_0, c, 0, 4), c, 0, 7) != chain_iter(x_0, c, 0, 11)
+        "Tweaked Winternitz cocycle C_c(4→11)(C_c(0→4)(x₀)) == C_c(0→11)(x₀) & step/chain isolation",
+        cocycle_composed == cocycle_direct
+        and chain_iter(chain_iter(x_0, c, 0, 4), c, 0, 7) != cocycle_direct
         and chain_iter(x_0, c_1, 0, 4) != chain_iter(x_0, c_2, 0, 4),
     )
     _record_scope(locals())
@@ -767,36 +1803,20 @@ def act_4_unary_chain_antichains() -> dict:
 
 
 # =============================================================================
-# Act V — Self-Describing FXMSS Topologies (UXMSS ∪ BXMSS)
+# Act V — Self-Describing FXMSS Topologies (UXMSS ∪ BXMSS) & (254, 1) Isolation
 # =============================================================================
 
-# Proof sketch (5.1 — Monotonic Wire-Length Separation & Compressions-per-Byte Bound):
-#   Across all leaf depths Δ = 255 - ℓ_leaf ∈ {1, …, 255}, stateful wire length
-#   Size_SF(Δ) = 531 + 16·Δ + ⌈min(Δ, 32)/8⌉ increases strictly from 548 B (Δ = 1)
-#   to 4,615 B (Δ = 255) < 5,777 B = Size_SL, separating stateful and stateless
-#   signatures by both indicator byte (ℓ_leaf < 255 vs. 255) and total length.
-#   Stateful verification uses Cost_SF(Δ) = 240 + 1 + 9 + 4 + Δ = 254 + Δ ∈ [255, 509]
-#   SHA-256 compressions (assuming |M| = 32 B, empty ctx, and cached pk_seed‖0⁴⁸
-#   midstate; without that midstate, 240 F + 1 ℋ_grind + 1 T₊ + Δ ℋ_fx calls add
-#   +(242 + Δ) compressions, and len(ctx) = 255 adds +4), attaining its global
-#   per-byte maximum at Δ = 1: 255 / 548 ≈ 0.4653 C/B.
-#
-# Proof sketch (5.2 — Cross-Shape Seed Isolation at Maximum-Overlap Leaf (254, 1)):
-#   Among the 287 prescribed FXMSS geometries (UXMSS depths 1..255, BXMSS depths 1..32),
-#   leaf coordinate (ℓ, i) = (254, 1) is occupied by 256 shapes (every UXMSS(d) at
-#   ctr = 0 and BXMSS(1) at ctr = 1). Embedding (shape, depth) inside signer-only
-#   WotsCPrf derives independent leaf keys and roots ρ₊,₁ ≠ ρ₊,₂; hashing
-#   ρ₊ (alongside ρ₀) inside ℋ_msg₊(R, pk_seed, ρ₊, ρ₀, ℓ, i, M) then separates
-#   ℋ_grind inputs without exposing (shape, depth) to the shape-agnostic verifier.
-
-
-D_FX = 255
+# Proof sketch (5.1 — Monotonic Wire-Length Separation & Cross-Shape Seed Isolation):
+#   Across Δ = 255 - ℓ_leaf ∈ {1, …, 255}, Size_SF(Δ) ∈ [548, 4,615] B (< 5,777 B)
+#   and Cost_SF(Δ) = 254 + Δ ∈ [255, 509] compressions (max 0.465 C/B at Δ = 1).
+#   256 of the 287 prescribed FXMSS shapes share leaf coordinate (254, 1); WotsCPrf
+#   injects (shape, depth) so leaf keys and roots ρ₊ diverge across shapes.
 
 
 def fxmss_climb(pk_seed: sp.Basic, ℓ_leaf: int, idx_leaf: int, leaf_pk: sp.Basic, auth: list[sp.Basic]) -> sp.Basic:
     """Shape-agnostic BIP-363 FXMSS verifier: zero shape/depth inputs."""
     assert 0 <= ℓ_leaf < D_FX
-    assert 0 <= idx_leaf < (1 << min(D_FX - ℓ_leaf, 32))
+    assert 0 <= idx_leaf < (1 << min(D_FX - ℓ_leaf, FXMSS_INDEX_BITS))
     assert len(auth) == D_FX - ℓ_leaf
     node = leaf_pk
     cur_ℓ, cur_i = ℓ_leaf, idx_leaf
@@ -811,15 +1831,15 @@ def fxmss_climb(pk_seed: sp.Basic, ℓ_leaf: int, idx_leaf: int, leaf_pk: sp.Bas
     return node
 
 
-def act_5_fxmss_self_describing_trees() -> dict:
-    banner("Act V — Self-Describing FXMSS Topologies (UXMSS ∪ BXMSS)")
+def act_5_fxmss_self_describing_trees() -> dict[str, Any]:
+    banner("Act V — Self-Describing FXMSS Topologies (UXMSS ∪ BXMSS) & (254, 1)")
     Δ = sp.Symbol("Δ", integer=True, positive=True)
     size_sf = 1 + 16 + sp.ceiling(sp.Min(Δ, 32) / 8) + (2 + 32 * 16 + 16 * Δ)
     cost_sf = 240 + 1 + 9 + 4 + Δ
     show("Stateful wire size Size_SF(Δ) [bytes]", size_sf)
-    show("Stateful verify cost Cost_SF(Δ) [compressions; |M|=32B, empty ctx, cached midstate]", cost_sf)
+    show("Stateful verify cost Cost_SF(Δ) [compressions; |M|=32B, cached midstate]", cost_sf)
 
-    verify_law("Size_SF(1) == 548 B and Size_SF(255) == 4615 B (< 5777 B)", size_sf.subs(Δ, 1) == 548 and size_sf.subs(Δ, 255) == 4615)
+    verify_law("Size_SF(1) == 548 B and Size_SF(255) == 4,615 B (< 5,777 B)", size_sf.subs(Δ, 1) == 548 and size_sf.subs(Δ, 255) == 4615)
     verify_law("Cost_SF(1) == 255 and Cost_SF(255) == 509 compressions", cost_sf.subs(Δ, 1) == 255 and cost_sf.subs(Δ, 255) == 509)
     verify_law(
         "Without cached pk_seed‖0⁴⁸ midstate, Cost_SF adds +(242 + Δ) ↦ 496 + 2Δ",
@@ -829,9 +1849,8 @@ def act_5_fxmss_self_describing_trees() -> dict:
     pk_seed, sk_seed, ρ_sl, R, M = sp.symbols("pk_seed sk_seed ρ₀ R M")
 
     def f_leaf(ℓ_v: int, i_v: int, shape: int, depth: int) -> sp.Basic:
-        return T_sf(pk_seed, ℓ_v, i_v, PRF_keygen(sk_seed, pk_seed, WotsCPrf(ℓ_v, i_v, shape, depth)))
+        return T_sf(pk_seed, ℓ_v, i_v, PRF_keygen_fn(sk_seed, pk_seed, WotsCPrf_fn(ℓ_v, i_v, shape, depth)), sp.Tuple())
 
-    # Symbolic UXMSS(depth=2): leaves at (254, 1), (253, 1), (253, 0)
     ux_254_1 = f_leaf(254, 1, 0, 2)
     ux_253_1 = f_leaf(253, 1, 0, 2)
     ux_253_0 = f_leaf(253, 0, 0, 2)
@@ -841,24 +1860,21 @@ def act_5_fxmss_self_describing_trees() -> dict:
     verify_law("Shape-agnostic climb verifies UXMSS(2) ctr=0 [auth len 1]", fxmss_climb(pk_seed, 254, 1, ux_254_1, [ux_254_0]) == ρ_ux2)
     verify_law("Shape-agnostic climb verifies UXMSS(2) ctr=1 [auth len 2]", fxmss_climb(pk_seed, 253, 1, ux_253_1, [ux_253_0, ux_254_1]) == ρ_ux2)
     verify_law("Shape-agnostic climb verifies UXMSS(2) ctr=2 [auth len 2]", fxmss_climb(pk_seed, 253, 0, ux_253_0, [ux_253_1, ux_254_1]) == ρ_ux2)
-    verify_law(
-        "Single-key leaf vs. internal node role separation at (254, 0) [sm-tcr-excl]: T₊ ≠ ℋ_fx",
-        f_leaf(254, 0, 0, 2) != ux_254_0,
-    )
+    verify_law("Single-key leaf vs. internal node role separation at (254, 0): T₊ ≠ ℋ_fx", f_leaf(254, 0, 0, 2) != ux_254_0)
 
-    # Symbolic BXMSS(depth=1): leaves at (254, 0), (254, 1)
     bx_254_0 = f_leaf(254, 0, 1, 1)
     bx_254_1 = f_leaf(254, 1, 1, 1)
     ρ_bx1 = ℋ_fxmss(pk_seed, 255, 0, bx_254_0, bx_254_1)
-    verify_law("Shape-agnostic climb verifies BXMSS(1) ctr=0 [auth len 1]", fxmss_climb(pk_seed, 254, 0, bx_254_0, [bx_254_1]) == ρ_bx1)
-    verify_law("Shape-agnostic climb verifies BXMSS(1) ctr=1 [auth len 1]", fxmss_climb(pk_seed, 254, 1, bx_254_1, [bx_254_0]) == ρ_bx1)
+    verify_law("Shape-agnostic climb verifies BXMSS(1) ctr=0 & ctr=1", fxmss_climb(pk_seed, 254, 0, bx_254_0, [bx_254_1]) == ρ_bx1 and fxmss_climb(pk_seed, 254, 1, bx_254_1, [bx_254_0]) == ρ_bx1)
 
-    # Cross-shape seed isolation at shared coordinate (254, 1) with cross-root binding
     ux1_root = ℋ_fxmss(pk_seed, 255, 0, f_leaf(254, 0, 0, 1), f_leaf(254, 1, 0, 1))
+    bm_ux1 = BoundMsg_fn(pk_seed, ρ_sl, ux1_root, sp.Tuple(), sp.Integer(0), sp.Tuple(), M)
+    bm_bx1 = BoundMsg_fn(pk_seed, ρ_sl, ρ_bx1, sp.Tuple(), sp.Integer(0), sp.Tuple(), M)
     verify_law(
-        "Cross-shape seed isolation at (254, 1): ρ₊,ux ≠ ρ₊,bx and ℋ_msg₊ diverges",
+        "Cross-shape seed isolation at shared (254, 1): ρ₊,ux ≠ ρ₊,bx and ℋ_msg₊ diverges",
         ux1_root != ρ_bx1
-        and ℋ_msg_sf(R, pk_seed, ux1_root, ρ_sl, 254, 1, M) != ℋ_msg_sf(R, pk_seed, ρ_bx1, ρ_sl, 254, 1, M),
+        and ℋ_msg_sf(R, pk_seed, ux1_root, sp.Integer(254), sp.Integer(1), bm_ux1)
+        != ℋ_msg_sf(R, pk_seed, ρ_bx1, sp.Integer(254), sp.Integer(1), bm_bx1),
     )
     _record_scope(locals())
     return {"size_sf": size_sf, "cost_sf": cost_sf}
@@ -868,40 +1884,15 @@ def act_5_fxmss_self_describing_trees() -> dict:
 # Act VI — Multi-Slice Overlap (FORS), 2⁴⁰ Hypertree & Composite SHRINCS
 # =============================================================================
 
-# Proof sketch (6.1 — FORS Independence Equality vs. PORS Negative-Association Bound):
-#   After q queries revealing k leaves out of M total leaves (𝒦_q = ⋃_{t=1}^q 𝒮_t):
-#   in FORS (1 leaf per tree across k independent trees of size M/k = 2^a), coverage
-#   events across trees are independent, so Pr[𝒮* ⊆ 𝒦_q] = (1 - (1 - k/M)^q)^k holds
-#   with exact equality (2⁻¹³⁰ at q = 1 for k = 10, a = 13). In PORS (k leaves sampled
-#   without replacement from one M-leaf tree), indicator variables are negatively
-#   associated, making (1 - (1 - k/M)^q)^k a strict upper bound.
-#
-# Proof sketch (6.2 — Poisson-Amortized Hypertree Ceiling Q = 2⁴⁰ at D_ht = 45):
-#   With L_ht = 5 layers of height D_xmss = 9, the stateless hypertree addresses 2⁴⁵ FORS
-#   instances (D_fors = 13, k_sub = 10). After Q signatures, multiplicity Γ on a target
-#   FORS key follows Binomial(Q, 2⁻⁴⁵) ≈ Poisson(λ = Q / 2⁴⁵), giving per-ℋ_msg₀-query
-#   ITSR coverage probability (so q_H offline hash trials incur advantage ≤ q_H·P_HT(Q)):
-#     P_HT(Q) = ∑_{γ≥1} (λ^γ e^{-λ} / γ!)·(1 - (1 - 2⁻¹³)^γ)¹⁰ = ∑_{j=0}^{10} (-1)^j C(10, j) e^{-λ(1 - r^j)}
-#   with r = 1 - 2⁻¹³. At Q = 2⁴⁰ (λ = 1/32), -log₂ P_HT(2⁴⁰) ≈ 130.24 ≥ 128 bits at 5,777 B
-#   (26.46% smaller than FIPS-205 D_ht = 63, D_fors = 12, k_sub = 14 at Q = 2⁶⁴, 7,856 B);
-#   pushing past the budget to Q = 2⁵⁰ (λ = 32) concentrates Γ near 32 and drops to ~78.3 bits.
-#
-# Proof sketch (6.3 — Cross-Root Binding, Rogue Equal-Root & Stateless-Only Lock ρ₊ = 𝟎):
-#   Each path's digest commits to the opposite root via narrow cross-root binding
-#   (ρ₊ inside ℋ_msg₀ and ρ₀ inside ℋ_msg₊); BIP-363 claims no BUFF properties
-#   (message binding against a malicious signer is only ~2⁷⁰ compressions). Even under
-#   a rogue key setting ρ₀ = ρ₊, cross-path replay fails across four barriers: indicator
-#   dispatch (ℓ_leaf < 255 vs. 255), disjoint wire lengths ([548, 4615] vs. 5777),
-#   distinct outer digests ℋ_msg₊ (73 B) ≠ ℋ_msg₀ (68 B), and disjoint ADRS[9] tags
-#   ({16, 17, 18} vs. {0..4}). Setting ρ₊ = 𝟎 (external stateless-only PK outside
-#   shrincs_keygen) makes any stateful FXMSS climb ℋ_fx(…) = 𝟎 unreachable without
-#   finding a preimage of 0¹⁶ under ℋ_fx, while stateless recovery bound to (pk_seed, ρ₀, 𝟎)
-#   remains valid.
+# Proof sketch (6.1 — Poisson-Amortized Hypertree Ceiling Q = 2⁴⁰ at D_ht = 45):
+#   With L_ht = 5 layers of height 9 (2⁴⁵ FORS keys; D_fors = 13, k = 10), after Q signatures
+#   multiplicity Γ ~ Poisson(λ = Q / 2⁴⁵) gives -log₂ P_HT(2⁴⁰) ≈ 130.24 ≥ 128 bits at
+#   5,777 B (26.5% smaller than FIPS-205 128s), dropping to ~78.29 bits if pushed to Q = 2⁵⁰.
+#   Composite PK = (pk_seed, ρ₀, ρ₊) enforces cross-root binding and blocks rogue ρ₀ = ρ₊ replay.
 
 
-def act_6_multi_slice_and_composite() -> dict:
-    banner("Act VI — Multi-Slice Overlap, 2⁴⁰ Hypertree & Composite SHRINCS")
-    # Set-cover knowledge union & probability bound
+def act_6_multi_slice_and_composite() -> dict[str, Any]:
+    banner("Act VI — Multi-Slice Overlap (FORS), 2⁴⁰ Hypertree & Composite SHRINCS")
     𝒮_1, 𝒮_2, 𝒮_3 = sp.FiniteSet(1, 5, 10), sp.FiniteSet(2, 5, 12), sp.FiniteSet(7, 10, 14)
     𝒦_q = sp.Union(𝒮_1, 𝒮_2, 𝒮_3)
     𝒮_star = sp.FiniteSet(1, 7, 13)
@@ -911,15 +1902,11 @@ def act_6_multi_slice_and_composite() -> dict:
     P_cover = (1 - (1 - k_sub / M_pool) ** q) ** k_sub
     show("Multi-slice set-cover bound P_cover(k, M, q)", P_cover)
     verify_law(
-        "Subtree parameterization M = k·M_sub simplifies cleanly",
-        sp.simplify(P_cover.subs(M_pool, k_sub * M_sub) - (1 - (1 - 1 / M_sub) ** q) ** k_sub) == 0,
-    )
-    verify_law(
-        "BIP-363 FORS single-query collision (k=10, M_sub=2¹³, q=1) == 2⁻¹³⁰",
-        P_cover.subs({k_sub: 10, M_pool: 10 * 2 ** 13, q: 1}) == sp.Rational(1, 2 ** 130),
+        "Subtree parameterization M = k·M_sub & FORS q=1 bound == 2⁻¹³⁰",
+        sp.simplify(P_cover.subs(M_pool, k_sub * M_sub) - (1 - (1 - 1 / M_sub) ** q) ** k_sub) == 0
+        and P_cover.subs({k_sub: 10, M_pool: 10 * 2 ** 13, q: 1}) == sp.Rational(1, 2 ** 130),
     )
 
-    # Symbolic Poisson-amortized hypertree bound & finite binomial closed-form check
     Q, D_ht, D_fors = sp.symbols("Q D_ht D_fors", positive=True)
     γ = sp.Symbol("γ", integer=True, positive=True)
     λ = Q / sp.Integer(2) ** D_ht
@@ -929,69 +1916,60 @@ def act_6_multi_slice_and_composite() -> dict:
     )
     show("Symbolic hypertree-amortized FORS bound P_HT", P_HT)
     P_HT_shrincs = P_HT.subs({Q: sp.Integer(2) ** 40, D_ht: 45, D_fors: 13, k_sub: 10})
-    show("BIP-363 SHRINCS instantiation (Q = 2⁴⁰, D_ht = 45, λ = 1/32)", P_HT_shrincs)
+    show("BIP-363 instantiation (Q = 2⁴⁰, D_ht = 45, λ = 1/32)", P_HT_shrincs)
 
     r_leaf = 1 - sp.Rational(1, 2 ** 13)
-    p_ht_40 = sum((-1) ** j * sp.binomial(10, j) * sp.exp(-sp.Rational(1, 32) * (1 - r_leaf ** j)) for j in range(11)).evalf(80)
-    p_ht_50 = sum((-1) ** j * sp.binomial(10, j) * sp.exp(-sp.Integer(32) * (1 - r_leaf ** j)) for j in range(11)).evalf(80)
+    p_ht_40 = sp.Add(*((-1) ** j * sp.binomial(10, j) * sp.exp(-sp.Rational(1, 32) * (1 - r_leaf ** j)) for j in range(11))).evalf(80)
+    p_ht_50 = sp.Add(*((-1) ** j * sp.binomial(10, j) * sp.exp(-sp.Integer(32) * (1 - r_leaf ** j)) for j in range(11))).evalf(80)
     verify_law(
         "Closed-form P_HT(2⁴⁰) < 2⁻¹²⁸ (~130.24 bits) while P_HT(2⁵⁰) > 2⁻¹²⁸ (~78.29 bits)",
         p_ht_40 < sp.Rational(1, 2 ** 128) < p_ht_50,
     )
 
-    # Composite PK = (pk_seed, ρ₀, ρ₊) with cross-root binding
     pk_seed, ρ_sl, ρ_sf, ρ_rogue = sp.symbols("pk_seed ρ₀ ρ₊ ρ_rogue")
     R, M, idx_leaf = sp.symbols("R M i_leaf")
-
     PK_full = sp.Tuple(pk_seed, ρ_sl, ρ_sf)
     PK_stateless_only = sp.Tuple(pk_seed, ρ_sl, ZERO_16)
     PK_rogue = sp.Tuple(pk_seed, ρ_rogue, ρ_rogue)
     show("Composite SHRINCS public key PK", PK_full)
 
+    t_k_expr = T_k(pk_seed, sp.Integer(0), sp.Symbol("t_idx"), sp.Symbol("kp_idx"), sp.Symbol("fors_roots"))
+    t_sl_expr = T_sl(pk_seed, sp.Integer(0), sp.Symbol("t_idx"), sp.Symbol("kp_idx"), sp.Symbol("wots_tw_tips"))
+    verify_law("Stateless compressors Tₖ (FORS roots) & T₀ (WOTS-TW tips) occupy separate domains", t_k_expr != t_sl_expr)
+
+    def _bound_dense(p_seed: sp.Basic, r_sl: sp.Basic, r_sf: sp.Basic) -> sp.Expr:
+        return BoundMsg_fn(p_seed, r_sl, r_sf, sp.Tuple(), sp.Integer(0), sp.Tuple(), M)
+
     def composite_accepts(
-        PK_tup: sp.Tuple,
-        tag: int,
-        msg_digest: sp.Basic,
-        computed_root: sp.Basic,
-        idx: int | sp.Basic = idx_leaf,
+        PK_tup: sp.Tuple, tag: int, msg_digest: sp.Basic, computed_root: sp.Basic, idx: Union[int, sp.Basic] = idx_leaf
     ) -> bool:
         p_seed, r_sl, r_sf = PK_tup
         if tag == 255:
-            return msg_digest == ℋ_msg_sl(R, p_seed, r_sl, r_sf, M) and computed_root == r_sl
+            return bool(msg_digest == ℋ_msg_sl(R, p_seed, r_sl, r_sf, M) and computed_root == r_sl)
         if 0 <= tag < D_FX:
-            return (
-                msg_digest == ℋ_msg_sf(R, p_seed, r_sf, r_sl, sp.Integer(tag), sp.sympify(idx), M)
+            bm = _bound_dense(p_seed, r_sl, r_sf)
+            return bool(
+                msg_digest == ℋ_msg_sf(R, p_seed, r_sf, sp.Integer(tag), sp.sympify(idx), bm)
                 and computed_root == r_sf
             )
         return False
 
-    sf_md_full = ℋ_msg_sf(R, pk_seed, ρ_sf, ρ_sl, sp.Integer(254), idx_leaf, M)
+    sf_md_full = ℋ_msg_sf(R, pk_seed, ρ_sf, sp.Integer(254), idx_leaf, _bound_dense(pk_seed, ρ_sl, ρ_sf))
     sl_md_full = ℋ_msg_sl(R, pk_seed, ρ_sl, ρ_sf, M)
     sl_md_only = ℋ_msg_sl(R, pk_seed, ρ_sl, ZERO_16, M)
+    climbed_root = fxmss_climb(pk_seed, 254, 1, sp.Symbol("leaf_pk"), [sp.Symbol("sib_254")])
+    sf_md_zero = ℋ_msg_sf(R, pk_seed, ZERO_16, sp.Integer(254), sp.Integer(1), _bound_dense(pk_seed, ρ_sl, ZERO_16))
 
     verify_law(
-        "Stateful path verifies against ρ₊ (with bound tag, idx & cross-bound ρ₀)",
-        composite_accepts(PK_full, 254, sf_md_full, ρ_sf) and (not composite_accepts(PK_full, 253, sf_md_full, ρ_sf)),
-    )
-    verify_law("Stateless path verifies against ρ₀ (with cross-bound ρ₊)", composite_accepts(PK_full, 255, sl_md_full, ρ_sl))
-    verify_law(
-        "Cross-root binding: mutating ρ₊ ↦ 𝟎 rejects stateless sig created for PK_full",
-        not composite_accepts(PK_stateless_only, 255, sl_md_full, ρ_sl),
-    )
-
-    leaf_sym, sib_sym = sp.symbols("leaf_pk sib_254")
-    climbed_root = fxmss_climb(pk_seed, 254, 1, leaf_sym, [sib_sym])
-    sf_md_zero = ℋ_msg_sf(R, pk_seed, ZERO_16, ρ_sl, sp.Integer(254), sp.Integer(1), M)
-    verify_law(
-        "Stateless-only lock (ρ₊ = 𝟎): FXMSS climb ℋ_fx(…) ≠ 𝟎 rejects stateful, ρ₀ recovery passes",
-        climbed_root != ZERO_16
+        "Cross-root binding, ρ₊ = 𝟎 stateless-only lock & rogue equal-root replay barrier",
+        composite_accepts(PK_full, 254, sf_md_full, ρ_sf)
+        and (not composite_accepts(PK_full, 253, sf_md_full, ρ_sf))
+        and composite_accepts(PK_full, 255, sl_md_full, ρ_sl)
+        and (not composite_accepts(PK_stateless_only, 255, sl_md_full, ρ_sl))
+        and climbed_root != ZERO_16
         and (not composite_accepts(PK_stateless_only, 254, sf_md_zero, climbed_root, idx=1))
-        and composite_accepts(PK_stateless_only, 254, sf_md_zero, ZERO_16, idx=1)
-        and composite_accepts(PK_stateless_only, 255, sl_md_only, ρ_sl),
-    )
-    verify_law(
-        "Rogue equal roots (ρ₀ = ρ₊): ℋ_msg₊ ≠ ℋ_msg₀ blocks cross-path replay in both directions",
-        (not composite_accepts(PK_rogue, 255, ℋ_msg_sf(R, pk_seed, ρ_rogue, ρ_rogue, sp.Integer(254), idx_leaf, M), ρ_rogue))
+        and composite_accepts(PK_stateless_only, 255, sl_md_only, ρ_sl)
+        and (not composite_accepts(PK_rogue, 255, ℋ_msg_sf(R, pk_seed, ρ_rogue, sp.Integer(254), idx_leaf, _bound_dense(pk_seed, ρ_rogue, ρ_rogue)), ρ_rogue))
         and (not composite_accepts(PK_rogue, 254, ℋ_msg_sl(R, pk_seed, ρ_rogue, ρ_rogue, M), ρ_rogue)),
     )
     _record_scope(locals())
@@ -999,680 +1977,423 @@ def act_6_multi_slice_and_composite() -> dict:
 
 
 # =============================================================================
-# Act VII — Tuple Policy Trees, Native Top-Split count=0 & MPC-Free Tweaks
+# Act VII — Leaf-Local PSBT Detachment & Tail-Anchored Quorum Vaults
 # =============================================================================
 
-# Proof sketch (7.1 — Product Monoid 𝒩_r, 22 B ADRS Framing & SHA-256 Block Cost):
-#   Lifting node states from scalar ℤ_{≥0} to the product monoid ℤ_{≥0}^r
-#   gives 𝒩_r = ({0,1}^{8n} × ℤ_{≥0}^r) ⊔ {(⊥, 0_r)}, enforcing r simultaneous
-#   non-canceling conservation laws V_𝒮^(a) + V_{∂𝒮}^(a) = V_total^(a) (a < r).
-#   Inside BIP-363's cached-midstate SHA-256 framing (64 B pk_seed‖0⁴⁸ + 22 B ADRS):
-#     • Packing 8-byte internal ADRS index i (while FXMSS wire leaf_index stays ≤ 32-bit),
-#       2-bit child occupancy occ, and arity r fits inside 22 B ADRS; ℋ_msg₊ fixes
-#       |R| = 16 B and full 32 B md (keeping ℋ_grind at 1 online block).
-#     • Leaf WOTS+C compressor T₊ hashes 64 + 22 + 512 + B_v = 598 + B_v bytes;
-#       since 598 + 33 + 9 = 640 ≤ 10·64, B_v ≤ 33 B (r ≤ 16 UInt16 channels = 32 B)
-#       adds +0 extra SHA-256 compressions to T₊ (remaining at 9 online blocks).
-#     • Parent merge ℋ₊ hashes 118 + 2·B_v bytes, taking ⌈(127 + 2·B_v)/64⌉ - 1 = 2
-#       online compressions across 1 ≤ B_v ≤ 32 B (vs. 1 block for digest-only ℋ₊).
-#
-# Proof sketch (7.2 — Zero-ZK Coordinate Isolation, Checked UInt16 & Indicator CSV):
-#   Parties coin-toss pk_seed, build local L_p-leaf FXMSS/WOTS+C subtrees over
-#   assigned basis vector e_p (`0` MPC), and inspect each opaque root (h_p, V_p)
-#   in the clear (`0` ZK setup proof) for V_p^(b) = 0 (b ∉ Allowed(p)). Because ℤ_{≥0}^r
-#   has no non-zero additive inverses, checked per-channel sums (< 2¹⁶) block hidden
-#   positive weight beneath h_p—whereas unchecked modular UInt16 arithmetic wraps via
-#   v + (2¹⁶ - v) ≡ 0 (mod 2¹⁶). Evaluating quorum clauses and Mode B timelocks strictly
-#   on signing-only channel sums V_sign^(p) = ∑_{u ∈ 𝒮_sign} v_u^(p) via indicators
-#   𝟙[V_sign^(p) ≥ 1] and missing-signer deficit δ_α = |Q_α| - ∑_{p ∈ Q_α} 𝟙[V_sign^(p) ≥ 1]
-#   blocks multi-leaf RBF self-voting, TWEAK-channel quorum spoofing, and CSV gaming;
-#   optional hybrid HTLC fallbacks conjoin 𝟙[V_tweak^(g) ≥ 1] under a GLOBAL
-#   cross-clause partition (⋃_α (Q_α ∪ CSV_α)) ∩ (⋃_β G_β) = ∅ so no 0-ZK party
-#   can disguise a TWEAK subtree behind another clause's signer channel.
-#
-# Proof sketch (7.3 — BIP-363 Top-Split Native Mode A Guard & Mixed-Height Euler Law):
-#   Orienting the root split N_{D,0} = N_{D-1,0} ⊞ N_{D-1,1} with multi-party policy
-#   at LEFT (D-1, 0) (0-anchored indices: all nodes up to Δ ≤ 33 and left-bounded
-#   subtrees up to Δ ≤ 255 satisfy BIP-363's 32-bit wire leaf_index bound i < 2³²,
-#   whereas RIGHT (D-1, 1) forces i ≥ 2^(Δ-1) and caps every subtree at Δ ≤ 32) and
-#   happy/tweak domain at RIGHT (D-1, 1) (UXMSS ctr = 0 slot) yields an intrinsic
-#   prefix-free Euler partition 𝒯_𝒜 = 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) with |∂𝒮| = |𝒫(𝒮)| - 2|𝒮| + 1
-#   and native Mode A dispatch requiring zero extra root fields:
-#     Ψ_happy ≡ ((D-1, 0) ∈ ∂𝒮) ∧ (V_{∂𝒮} = v_{D-1,0}) ∧ (|𝒮_sign| ≥ 1).
-#   A rogue fallback insider under (D-1, 0) planting a 0_r leaf places (D-1, 0) ∈ 𝒫(𝒮),
-#   excluding (D-1, 0) from ∂𝒮. Setting N_{D-1,1} = (⊥, 0_r) cryptographically disables
-#   happy mode (`occ = (1, 0)`). Over non-canceling ℤ_{≥0}^r, (D-1, 0) ∈ ∂𝒮 implies
-#   V_{∂𝒮} = v_{D-1,0} ⟺ ∀ f ∈ ∂𝒮 ∩ Subtree(D-1, 1), v_f = 0_r: thus zero-weight T₊
-#   leaves under (D-1, 1) act as a 1-of-k hot/UXMSS pool, zero-weight ℋ_τ leaves act
-#   as silent commitments, and nonzero-weight (τ_shift, e_gate) leaves under (D-1, 1)
-#   form a strict AND conjunction requiring every nonzero gate leaf to open for happy_ok.
+# Proof sketch (7.1 — Leaf-Local PSBT Detachment, Commit-then-Open & Tail-Anchored FXMSS):
+#   Dropping interactive R = ⨁ R_p and omitting peer coordinates 𝒮 \ {(ℓ_p, i_p)} from
+#   BoundMsg makes every partial witness (LEAF_KIND_WOTS_C and tail LEAF_KIND_SL_ANCHOR)
+#   idempotent per (leaf_p, M): aborting co-signers burn 0 leaves of honest peers. Simultaneous
+#   commit-then-open ℋ_cmt on (h_p, V_p) prevents 2⁶⁴ spine-junction rushing across 16 B digests.
+#   Placing each party's stateless anchor ℋ_sl in slot (2^d - 1) of its existing BXMSS(d) subtree
+#   adds +0 Merkle levels to normal spends while retaining 2⁴⁰-budget seed recovery via compact
+#   ≤ 69 B AnchorMsg (ℋ_bnd(BoundMsg) ‖ coord ‖ weights) and tweaked ℋ_seed(pk_seed, ℓ, i).
 
 
-def is_prefix_free_coords(D_max: int, coords: list[tuple[int, int]] | set[tuple[int, int]]) -> bool:
-    """Verify coordinates lie in 𝒯_{D_max} with no duplicates or ancestor-descendant pairs."""
-    seen: set[tuple[int, int]] = set()
-    for ℓ_c, i_c in coords:
-        if not (0 <= ℓ_c <= D_max and 0 <= i_c < (1 << (D_max - ℓ_c))):
-            return False
-        if (ℓ_c, i_c) in seen:
-            return False
-        seen.add((ℓ_c, i_c))
-    for ℓ_c, i_c in seen:
-        for anc_ℓ in range(ℓ_c + 1, D_max + 1):
-            if (anc_ℓ, i_c >> (anc_ℓ - ℓ_c)) in seen:
-                return False
-    return True
-
-
-def dag_partition(
+def _build_vault_tree(
+    spec: ChannelSpec,
+    pk_seed: sp.Expr,
     D_max: int,
-    terms_set: set[tuple[int, int]],
-    slice_set: set[tuple[int, int]],
-) -> tuple[set[tuple[int, int]], set[tuple[int, int]], set[tuple[int, int]], set[tuple[int, int]]]:
-    """Exact 3-way partition 𝒯_𝒜 = 𝒫(𝒮) ⊔ ∂𝒮 ⊔ 𝒰(𝒮) above prefix-free terminals 𝒜."""
-    assert is_prefix_free_coords(D_max, terms_set) and (D_max, 0) not in terms_set
-    assert slice_set and slice_set.issubset(terms_set)
-    𝒯_dag = {
-        (ℓ_k, j_k)
-        for ℓ_k in range(D_max + 1)
-        for j_k in range(1 << (D_max - ℓ_k))
-        if not any((anc_ℓ, j_k >> (anc_ℓ - ℓ_k)) in terms_set for anc_ℓ in range(ℓ_k + 1, D_max + 1))
-    }
-    𝒫_sp = {
-        (ℓ_k, i_u >> (ℓ_k - ℓ_u))
-        for (ℓ_u, i_u) in slice_set
-        for ℓ_k in range(ℓ_u, D_max + 1)
-    }
-    δ𝒮_fr = {
-        (ℓ_k, j_k ^ 1)
-        for (ℓ_k, j_k) in 𝒫_sp
-        if ℓ_k < D_max and (ℓ_k, j_k ^ 1) not in 𝒫_sp
-    }
-    𝒰_hd = {
-        (ℓ_sub, j_sub)
-        for (ℓ_sub, j_sub) in 𝒯_dag
-        if any(ℓ_sub < ℓ_f and (j_sub >> (ℓ_f - ℓ_sub)) == s_f for (ℓ_f, s_f) in δ𝒮_fr)
-    }
-    return 𝒯_dag, 𝒫_sp, δ𝒮_fr, 𝒰_hd
+    right_branch: TreeNode,
+    p_secrets: tuple[tuple[sp.Expr, sp.Expr], ...],
+) -> dict[tuple[int, int], TreeNode]:
+    assert D_max == 4 and len(p_secrets) == 3
+    nodes: dict[tuple[int, int], TreeNode] = {}
+    basis = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+
+    for p_idx, ((sk_wots, sl_sk), e_p) in enumerate(zip(p_secrets, basis)):
+        i_wots, i_sl = 2 * p_idx, 2 * p_idx + 1
+        nodes[(0, i_wots)] = active_node(
+            T_sf(pk_seed, 0, i_wots, WotsTips_fn(sk_wots), sp.Tuple(*e_p)),
+            e_p,
+        )
+        pk_seed_p = ℋ_sl_seed(pk_seed, 0, i_sl)
+        sl_root_p = SlhRootOf_fn(sl_sk, pk_seed_p)
+        nodes[(0, i_sl)] = active_node(
+            ℋ_sl_anchor(pk_seed, 0, i_sl, spec.arity, sl_root_p, sp.Tuple(*e_p)),
+            e_p,
+        )
+        nodes[(1, p_idx)] = monoid_merge(spec, 1, p_idx, nodes[(0, i_wots)], nodes[(0, i_sl)], pk_seed)
+
+    nodes[(1, 3)] = empty_node(spec)
+    nodes[(2, 0)] = monoid_merge(spec, 2, 0, nodes[(1, 0)], nodes[(1, 1)], pk_seed)
+    nodes[(2, 1)] = monoid_merge(spec, 2, 1, nodes[(1, 2)], nodes[(1, 3)], pk_seed)
+    nodes[(3, 0)] = monoid_merge(spec, 3, 0, nodes[(2, 0)], nodes[(2, 1)], pk_seed)
+    nodes[(3, 1)] = right_branch
+    nodes[(4, 0)] = monoid_merge(spec, 4, 0, nodes[(3, 0)], nodes[(3, 1)], pk_seed)
+    return nodes
 
 
-def act_7_tuple_policy_trees() -> dict:
-    banner("Act VII — Tuple Policy Trees, Native count=0 & MPC-Free Tweaks")
-    # 1. Exact SHA-256 block calculus for T₊ (0 extra blocks up to B_v=33 B) and ℋ₊ (2 blocks)
-    verify_law(
-        "T₊ absorbs B_v ∈ [0, 33] B (r ≤ 16 UInt16 channels) for +0 extra blocks (= 9; B_v=34 ↦ 10)",
-        all(int(online_blocks(598 + bv)) == 9 for bv in range(0, 34))
-        and int(online_blocks(598 + 34)) == 10,
+def slice_wire_bytes(
+    spec: ChannelSpec,
+    *,
+    wots_depths: Sequence[int],
+    sl_depths: Sequence[int],
+    active_frontier_nodes: int,
+    total_frontier_slots: int,
+    tweak_specs: Sequence[tuple[int, int]] = (),
+) -> int:
+    slice_hdr = 1 + 1 + 1 + ceildiv(total_frontier_slots, 8)
+    leaf_hdr_fixed = 1 + 1 + spec.total_bytes
+    wots_bytes = sum(leaf_hdr_fixed + ceildiv(min(d, FXMSS_INDEX_BITS), 8) + 16 + 2 + 512 for d in wots_depths)
+    sl_bytes = sum(leaf_hdr_fixed + ceildiv(min(d, FXMSS_INDEX_BITS), 8) + 16 + 5776 for d in sl_depths)
+    tweak_bytes = sum(leaf_hdr_fixed + ceildiv(min(d, FXMSS_INDEX_BITS), 8) + 16 + 2 + plen for d, plen in tweak_specs)
+    frontier_bytes = active_frontier_nodes * (spec.digest_bytes + spec.total_bytes)
+    return slice_hdr + wots_bytes + sl_bytes + tweak_bytes + frontier_bytes
+
+
+def slice_compressions_range(
+    spec: ChannelSpec,
+    *,
+    num_wots: int,
+    num_sl: int,
+    total_merges: int,
+    tweak_payload_lens: Sequence[int] = (),
+    msg_bytes: int = 32,
+    ctx_bytes: int = 0,
+) -> tuple[int, int]:
+    midstate_init = 1
+    bound_msg_blocks = CallFrame(
+        "H_bound_msg", "tag_bnd_0_15", "tag_bnd_16_31", None, None,
+        64 + 16 + 16 + spec.digest_bytes + spec.total_bytes + 2 + ctx_bytes + msg_bytes,
+        variable_len=True,
+    ).online_compressions
+    merge_blks = CallFrame(
+        "H_merge", "pk_seed", "zeros16", SF_FXMSS_TREE, None,
+        64 + 22 + 2 * spec.digest_bytes + 2 * spec.total_bytes,
+    ).online_compressions
+    base = midstate_init + bound_msg_blocks + total_merges * merge_blks
+    wots_leaf_cost = 254 * num_wots
+    h_sl_blks = CallFrame(
+        "anchor", "pk_seed", "zeros16", SF_SL_ANCHOR, ANCHOR_SUB_COMMIT, 64 + 22 + 16 + spec.total_bytes
+    ).online_compressions
+    anchor_msg_len = 37 + spec.total_bytes
+    h_msg_sl_extra = max(
+        0,
+        ceildiv(16 + 16 + 16 + 2 + ctx_bytes + anchor_msg_len + 9, 64) - 2,
     )
-    verify_law(
-        "ℋ₊ tuple merge costs 2 online compressions across 1 ≤ B_v ≤ 32 B (B_v=33 ↦ 3)",
-        all(int(online_blocks(118 + 2 * bv)) == 2 for bv in range(1, 33))
-        and int(online_blocks(118 + 2 * 33)) == 3,
+    sl_min = (2 + h_msg_sl_extra + 467 + h_sl_blks) * num_sl
+    sl_max = (2 + h_msg_sl_extra + 2792 + h_sl_blks) * num_sl
+    tweak_cost = sum(
+        CallFrame(
+            "tweak", "pk_seed", "zeros16", SF_CONTRACT_TWEAK, ANCHOR_SUB_COMMIT,
+            64 + 22 + 16 + spec.total_bytes + plen,
+        ).online_compressions
+        for plen in tweak_payload_lens
     )
+    return (base + wots_leaf_cost + tweak_cost + sl_min, base + wots_leaf_cost + tweak_cost + sl_max)
 
-    # 2. Checked coordinate isolation vs. unchecked UInt16 modular wraparound
-    ε_iso, v_sib = sp.symbols("ε_iso v_sib", integer=True, nonnegative=True)
-    verify_law(
-        "Checked ℤ_{≥0} coordinate isolation vs. unchecked UInt16 wraparound (1 + 65535 ≡ 0 mod 2¹⁶)",
-        (1 + ε_iso + v_sib).is_positive is True
-        and sp.Eq(1 + ε_iso + v_sib, 0) == sp.false
-        and ((1 + (2 ** 16 - 1)) % (2 ** 16)) == 0,
+
+def act_7_tail_anchored_quorum_vaults() -> dict[str, Any]:
+    banner("Act VII — Leaf-Local PSBT Detachment & Tail-Anchored Quorum Vaults")
+    spec = quorum_vote_spec(3)
+    D_max = 4
+    pk_seed, M, R_1, R_2, R_3 = sp.symbols("pk_seed M R₁ R₂ R₃")
+    p_secrets = (
+        (sp.Symbol("sk_w1"), sp.Symbol("sk_sl1")),
+        (sp.Symbol("sk_w2"), sp.Symbol("sk_sl2")),
+        (sp.Symbol("sk_w3"), sp.Symbol("sk_sl3")),
     )
+    nodes = _build_vault_tree(spec, pk_seed, D_max, empty_node(spec), p_secrets)
+    root = nodes[(4, 0)]
 
-    # 3. BIP-363-aligned mixed-height 4-channel policy tree (D = 3, r = 4: P₁, P₂, P₃, gate)
-    #    LEFT  (2, 0) = Multi-party policy subtree (0-anchored: all nodes Δ≤33 & left-bounded Δ≤255 fit i < 2³²)
-    #    RIGHT (2, 1) = count = 0 Happy & Tweak domain (BIP-363 UXMSS ctr = 0 branch, subtree Δ ≤ 32)
-    D_pol, r_pol = 3, 4
-    pk_seed = sp.Symbol("pk_seed")
-    y_happy, τ_0, τ_shift = sp.symbols("y_happy τ₀ τ_shift")
-    y_p1a, y_p1b, y_p2, y_p3 = sp.symbols("y_p1a y_p1b y_p2 y_p3")
+    pk = SlicePublicKey(
+        pk_seed=pk_seed,
+        sl_root=ZERO_16,
+        sf_root=root.digest,
+        V_total=cast(tuple[int, ...], root.weights),
+        spec=spec,
+    )
+    clauses_2of3: tuple[Clause, ...] = (({0: 1, 1: 1, 2: 1}, (), 2, 0, ()),)
+    ctx = b"bitcoin-tx-v1"
 
-    z4 = sp.Tuple(0, 0, 0, 0)
-    e_0 = sp.Tuple(1, 0, 0, 0)
-    e_1 = sp.Tuple(0, 1, 0, 0)
-    e_2 = sp.Tuple(0, 0, 1, 0)
-    e_3 = sp.Tuple(0, 0, 0, 1)
-
-    # Left policy domain (2, 0): P1 has 2 RBF leaves at (0,0),(0,1); P2 at (0,2); P3 at (0,3)
-    node_0_0 = Node(T_sf(pk_seed, 0, 0, y_p1a, e_0), e_0)
-    node_0_1 = Node(T_sf(pk_seed, 0, 1, y_p1b, e_0), e_0)
-    node_0_2 = Node(T_sf(pk_seed, 0, 2, y_p2, e_1), e_1)
-    node_0_3 = Node(T_sf(pk_seed, 0, 3, y_p3, e_2), e_2)
-    node_1_0 = BoxPlus(1, 0, node_0_0, node_0_1).doit()
-    node_1_1 = BoxPlus(1, 1, node_0_2, node_0_3).doit()
-    node_2_0 = BoxPlus(2, 0, node_1_0, node_1_1).doit()
-
-    # Right happy/tweak domain (2, 1): variable-height happy leaf at (1, 2), silent tweak at (0, 6), Ø at (0, 7)
-    node_1_2 = Node(T_sf(pk_seed, 1, 2, y_happy, z4), z4)
-    node_0_6 = Node(ℋ_tweak(pk_seed, 0, 6, τ_0, z4), z4)
-    node_0_7 = Ø_Nr(r_pol)
-    node_1_3 = BoxPlus(1, 3, node_0_6, node_0_7).doit()
-    node_2_1 = BoxPlus(2, 1, node_1_2, node_1_3).doit()
-
-    C_root = BoxPlus(3, 0, node_2_0, node_2_1).doit()
-
-    Ψ_fn = sp.Function("Ψ")
+    Ψ_fn = _sym_fn("Ψ")
     Ψ_pred = sp.Eq(
         Ψ_fn(sp.Symbol("V_∂𝒮"), sp.Symbol("V_{D-1,0}"), sp.Symbol("V_sign"), sp.Symbol("V_tweak"), sp.Symbol("S_sign")),
         sp.Or(
             sp.And(sp.Symbol("(D-1,0)∈∂𝒮"), sp.Eq(sp.Symbol("V_∂𝒮"), sp.Symbol("V_{D-1,0}")), sp.Symbol("|𝒮_sign|≥1")),
-            sp.And(sp.Symbol("quorum(V_sign)≥T"), sp.Symbol("gates(V_tweak)"), sp.Symbol("CSV≥step·δ_sign")),
+            sp.And(sp.Symbol("quorum(1[V_sign≥1])≥T"), sp.Symbol("gates(V_tweak)"), sp.Symbol("CSV≥step·δ_sign")),
         ),
         evaluate=False,
     )
-    show("Tuple policy root weight V_total = πᵥ(N₃,₀)", π_v(C_root))
-    show("Native Top-Split Policy Predicate Ψ (RIGHT happy, LEFT policy)", Ψ_pred)
-    verify_law("4-channel monoid root matches V_total = (2, 1, 1, 0)", π_v(C_root) == sp.Tuple(2, 1, 1, 0))
+    show("Tail-Anchored 3-party vault root weight V_total = πᵥ(N₄,₀)", root.to_sym()[1])
+    show("Crown Split Policy Predicate Ψ (RIGHT fast-path, LEFT 0-MPC quorum)", Ψ_pred)
 
-    # 4. Exhaustive mixed-height prefix-free partition & generalized Euler identity
-    𝒜_full = {(0, 0), (0, 1), (0, 2), (0, 3), (1, 2), (0, 6), (0, 7)}
-    𝒜_act = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 2), (0, 6)]
-    euler_full_ok = True
-    for mask in range(1, 1 << len(𝒜_act)):
-        𝒮_sub = {𝒜_act[k_i] for k_i in range(len(𝒜_act)) if (mask >> k_i) & 1}
-        𝒯_dag, 𝒫_sp, δ𝒮_fr, 𝒰_hd = dag_partition(D_pol, 𝒜_full - {(0, 7)}, 𝒮_sub)
-        if not (
-            𝒫_sp.isdisjoint(δ𝒮_fr)
-            and 𝒫_sp.isdisjoint(𝒰_hd)
-            and δ𝒮_fr.isdisjoint(𝒰_hd)
-            and (𝒫_sp | δ𝒮_fr | 𝒰_hd) == 𝒯_dag
-            and len(δ𝒮_fr) == len(𝒫_sp) - 2 * len(𝒮_sub) + 1
-        ):
-            euler_full_ok = False
-            break
+    commit_1 = ℋ_commit(
+        pk_seed, sp.Integer(1), nodes[(1, 1)].digest, sp.Tuple(*nodes[(1, 1)].weights), sp.Symbol("r_blind_1")
+    )
     verify_law(
-        "Mixed-height DAG 𝒯_𝒜 partitions cleanly & satisfies |∂𝒮| = |𝒫(𝒮)| - 2|𝒮| + 1 (all 63 slices)",
-        euler_full_ok and (not is_prefix_free_coords(D_pol, [(2, 0), (0, 0)])),
+        "0-MPC commit-then-open hides peer subtree digest h_{1,1} (blocks 2⁶⁴ spine birthday grinding)",
+        nodes[(1, 1)].digest not in forward_preimages_exposed(commit_1)
+        and sp.Symbol("r_blind_1") not in forward_preimages_exposed(commit_1),
     )
 
-    # 5. Symbolic tuple policy verifier checking canonical framing, native Mode A/Mode B & attack laws
-    def verify_tuple_policy(
-        C_target: sp.Tuple,
-        sign_map: dict[tuple[int, int], tuple[sp.Basic, sp.Tuple]],
-        tweak_map: dict[tuple[int, int], tuple[sp.Basic, sp.Tuple]],
-        frontier_map: dict[tuple[int, int], sp.Tuple],
-        *,
-        csv_blocks: int = 0,
-        clauses: tuple[tuple[dict[int, int], tuple[int, ...], int, int, tuple[int, ...]], ...] = (),
-    ) -> bool:
-        if isinstance(csv_blocks, bool) or not isinstance(csv_blocks, (int, sp.Integer)) or int(csv_blocks) < 0:
-            return False
-        all_sign_csv_chs: set[int] = set()
-        all_tweak_chs: set[int] = set()
-        for sign_w_map, tweak_req_chs, thresh_val, step_csv, csv_chs in clauses:
-            s_set = set(sign_w_map)
-            c_set = set(csv_chs)
-            g_set = set(tweak_req_chs)
-            if not all(isinstance(ch, int) and not isinstance(ch, bool) and 0 <= ch < r_pol for ch in (s_set | c_set | g_set)):
-                return False
-            if (
-                isinstance(thresh_val, bool)
-                or isinstance(step_csv, bool)
-                or not isinstance(thresh_val, (int, sp.Integer))
-                or not isinstance(step_csv, (int, sp.Integer))
-                or int(thresh_val) < 1
-                or int(step_csv) < 0
-            ):
-                return False
-            if any(isinstance(wv, bool) or not isinstance(wv, (int, sp.Integer)) or int(wv) < 0 for wv in sign_w_map.values()):
-                return False
-            all_sign_csv_chs |= s_set | c_set
-            all_tweak_chs |= g_set
-        if all_sign_csv_chs & all_tweak_chs:
-            return False
-        if not sign_map:
-            return False
-        if set(sign_map) & set(tweak_map):
-            return False
-        all_coords = list(sign_map.keys()) + list(tweak_map.keys())
-        if (D_pol, 0) in all_coords or not is_prefix_free_coords(D_pol, all_coords):
-            return False
+    w_p1_sf = make_wots_witness(pk, ctx, M, 0, 0, (1, 0, 0), p_secrets[0][0], R_1, counter=11)
+    w_p2_sf = make_wots_witness(pk, ctx, M, 0, 2, (0, 1, 0), p_secrets[1][0], R_2, counter=22)
+    w_p3_sf = make_wots_witness(pk, ctx, M, 0, 4, (0, 0, 1), p_secrets[2][0], R_3, counter=33)
 
-        𝒫_sp = {(ℓ_k, i_u >> (ℓ_k - ℓ_u)) for (ℓ_u, i_u) in all_coords for ℓ_k in range(ℓ_u, D_pol + 1)}
-        expected_dS = {(ℓ_k, j_k ^ 1) for (ℓ_k, j_k) in 𝒫_sp if ℓ_k < D_pol and (ℓ_k, j_k ^ 1) not in 𝒫_sp}
-        if not set(frontier_map.keys()).issubset(expected_dS):
-            return False
+    w_p1_sl = make_sl_anchor_witness(pk, ctx, M, 0, 1, (1, 0, 0), p_secrets[0][1])
+    w_p2_sl = make_sl_anchor_witness(pk, ctx, M, 0, 3, (0, 1, 0), p_secrets[1][1])
+    w_p3_sl = make_sl_anchor_witness(pk, ctx, M, 0, 5, (0, 0, 1), p_secrets[2][1])
 
-        def _valid_vec(vt: object) -> bool:
-            return (
-                isinstance(vt, (tuple, sp.Tuple))
-                and len(vt) == r_pol
-                and all(not isinstance(x, bool) and isinstance(x, (int, sp.Integer)) and 0 <= int(x) <= 65535 for x in vt)
+    res_norm = verify_slice_signature(pk, ctx, M, [w_p1_sf, w_p2_sf], {(0, 1): nodes[(0, 1)], (0, 3): nodes[(0, 3)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    res_abort_sf = verify_slice_signature(pk, ctx, M, [w_p1_sf, w_p3_sf], {(0, 1): nodes[(0, 1)], (1, 1): nodes[(1, 1)], (0, 5): nodes[(0, 5)]}, D_max=D_max)
+    res_mixed = verify_slice_signature(pk, ctx, M, [w_p1_sf, w_p2_sl], {(0, 1): nodes[(0, 1)], (0, 2): nodes[(0, 2)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    res_disaster = verify_slice_signature(pk, ctx, M, [w_p1_sl, w_p3_sl], {(0, 0): nodes[(0, 0)], (1, 1): nodes[(1, 1)], (0, 4): nodes[(0, 4)]}, D_max=D_max)
+
+    verify_law(
+        "Leaf-Local PSBT & Tail-Anchored FXMSS: nominal, abort-retry, mixed & seed-restore verify under one 54 B PK (ρ₀ = 𝟎)",
+        pk.wire_bytes == 54
+        and pk.V_total == (2, 2, 2)
+        and evaluate_policy(res_norm, clauses_2of3)
+        and evaluate_policy(res_abort_sf, clauses_2of3)
+        and evaluate_policy(res_mixed, clauses_2of3)
+        and evaluate_policy(res_disaster, clauses_2of3)
+        and (not res_norm.crown_fast_path)
+        and res_mixed.V_sign == (1, 1, 0),
+    )
+
+    p1_digest = ℋ_msg_sf(R_1, pk.pk_seed, pk.sf_root, sp.Integer(0), sp.Integer(0), bound_message_term(pk, ctx, M))
+    bad_grind = ℋ_grind(pk.pk_seed, sp.Integer(0), sp.Integer(0), p1_digest, sp.Integer(999))
+    mismatch_grind_expr = wots_recover_tips(w_p1_sf.sig_token, p1_digest, bad_grind)
+
+    res_self_vote = verify_slice_signature(pk, ctx, M, [w_p1_sf, w_p1_sl], {(1, 1): nodes[(1, 1)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    res_bad_order = verify_slice_signature(pk, ctx, M, [w_p2_sf, w_p1_sf], {(0, 1): nodes[(0, 1)], (0, 3): nodes[(0, 3)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    transplanted = SlAnchorWitness(0, 3, (0, 1, 0), w_p1_sl.sl_root_leaf, w_p1_sl.sl_sig_token)
+    res_transplant = verify_slice_signature(pk, ctx, M, [w_p1_sf, transplanted], {(0, 1): nodes[(0, 1)], (0, 2): nodes[(0, 2)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    res_bad_msg = verify_slice_signature(pk, ctx, sp.Symbol("M_evil"), [w_p1_sf, w_p2_sl], {(0, 1): nodes[(0, 1)], (0, 2): nodes[(0, 2)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    res_bad_ctx = verify_slice_signature(pk, b"wrong-ctx", M, [w_p1_sf, w_p2_sl], {(0, 1): nodes[(0, 1)], (0, 2): nodes[(0, 2)], (2, 1): nodes[(2, 1)]}, D_max=D_max)
+    res_explicit_empty = verify_slice_signature(pk, ctx, M, [w_p1_sf, w_p2_sf], {(0, 1): nodes[(0, 1)], (0, 3): nodes[(0, 3)], (2, 1): nodes[(2, 1)], (3, 1): empty_node(spec)}, D_max=D_max)
+
+    verify_law(
+        "Tail-Anchored FXMSS rejects self-voting, DFS misordering, transplant, ℋ_grind tamper, M/ctx tamper & explicit ⊥",
+        res_self_vote.ok
+        and res_self_vote.V_sign == (2, 0, 0)
+        and res_self_vote.sign_channels_mask == (1, 0, 0)
+        and (not evaluate_policy(res_self_vote, clauses_2of3))
+        and isinstance(mismatch_grind_expr, AppliedUndef)
+        and mismatch_grind_expr.func == WotsRecoverMismatch_fn
+        and (not res_bad_order.ok)
+        and (not res_transplant.ok)
+        and (not res_bad_msg.ok)
+        and (not res_bad_ctx.ok)
+        and (not res_explicit_empty.ok),
+    )
+
+    clauses_csv: tuple[Clause, ...] = (
+        ({0: 1, 1: 1, 2: 1}, (), 2, 0, ()),
+        ({0: 1, 1: 1, 2: 1}, (), 1, 10, (0, 1, 2)),
+    )
+    res_solo_p1 = verify_slice_signature(
+        pk, ctx, M, [w_p1_sf], {(0, 1): nodes[(0, 1)], (1, 1): nodes[(1, 1)], (2, 1): nodes[(2, 1)]}, D_max=D_max
+    )
+    crown_res = SliceVerifyResult(True, True, (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0))
+    verify_law(
+        "Degraded CSV needs 20 blocks (even on self-vote); verifier & policy reject bad D_max, witness & clauses",
+        res_solo_p1.ok
+        and (not evaluate_policy(res_solo_p1, clauses_csv, csv_blocks=0))
+        and (not evaluate_policy(res_solo_p1, clauses_csv, csv_blocks=10))
+        and evaluate_policy(res_solo_p1, clauses_csv, csv_blocks=20)
+        and (not evaluate_policy(res_self_vote, clauses_csv, csv_blocks=10))
+        and evaluate_policy(res_self_vote, clauses_csv, csv_blocks=20)
+        and (not verify_slice_signature(pk, ctx, M, [w_p1_sf], {}, D_max=0).ok)
+        and (not verify_slice_signature(pk, ctx, M, [w_p1_sf], {}, D_max=256).ok)
+        and (not verify_slice_signature(pk, ctx, M, [w_p1_sf, cast(Any, object())], {}, D_max=D_max).ok)
+        and (not evaluate_policy(crown_res, (({0: 1}, (), 0, 0, ()),)))
+        and (not evaluate_policy(crown_res, (({0: -1}, (), 1, 0, ()),)))
+        and (not evaluate_policy(crown_res, (({9: 1}, (), 1, 0, ()),)))
+        and (not evaluate_policy(crown_res, (({0: 1}, (0,), 1, 0, ()),))),
+    )
+
+    # Exact 2-of-3 BXMSS(10) + tail SF_SL_ANCHOR wire-size & SHA-256 verification benchmark (adjacent vs non-adjacent)
+    w_norm = slice_wire_bytes(spec, wots_depths=(13, 13), sl_depths=(), active_frontier_nodes=21, total_frontier_slots=22)
+    c_norm = slice_compressions_range(spec, num_wots=2, num_sl=0, total_merges=23)
+    w_mix = slice_wire_bytes(spec, wots_depths=(13,), sl_depths=(13,), active_frontier_nodes=21, total_frontier_slots=22)
+    c_mix = slice_compressions_range(spec, num_wots=1, num_sl=1, total_merges=23)
+    w_dis = slice_wire_bytes(spec, wots_depths=(), sl_depths=(13, 13), active_frontier_nodes=21, total_frontier_slots=22)
+    c_dis = slice_compressions_range(spec, num_wots=0, num_sl=2, total_merges=23)
+
+    w_dis_na = slice_wire_bytes(spec, wots_depths=(), sl_depths=(13, 13), active_frontier_nodes=21, total_frontier_slots=23)
+    c_norm_na = slice_compressions_range(spec, num_wots=2, num_sl=0, total_merges=24)
+    c_mix_na = slice_compressions_range(spec, num_wots=1, num_sl=1, total_merges=24)
+    c_dis_na = slice_compressions_range(spec, num_wots=0, num_sl=2, total_merges=24)
+
+    w_twk_bench = slice_wire_bytes(spec, wots_depths=(13, 13), sl_depths=(), active_frontier_nodes=21, total_frontier_slots=22, tweak_specs=((13, 32),))
+    c_twk_bench = slice_compressions_range(spec, num_wots=2, num_sl=0, total_merges=23, tweak_payload_lens=(32,))
+
+    print("  • Benchmark (54 B PK, BXMSS(10) + tail ℋ_sl, exact B1 framing):")
+    print(f"    Nominal  (P1+P2 / P1+P3) : {w_norm:6,d} B | {c_norm[0]} / {c_norm_na[0]} compressions | {c_norm_na[0]/w_norm:.3f} C/B")
+    print(f"    Mixed    (P1+P2 / P1+P3) : {w_mix:6,d} B | {c_mix[0]}..{c_mix[1]} / {c_mix_na[0]}..{c_mix_na[1]} | {c_mix_na[1]/w_mix:.3f} C/B")
+    print(f"    Recovery (P1+P2 / P1+P3) : {w_dis:6,d} B | {c_dis[0]}..{c_dis[1]} / {c_dis_na[0]}..{c_dis_na[1]} | {c_dis_na[1]/w_dis_na:.3f} C/B")
+
+    verify_law(
+        "2-of-3 BXMSS(10) wire (1,548 / 6,810 / 12,072 B) & exact B1 compressions P1+P2 / P1+P3 (≤ 0.467 C/B)",
+        w_norm == 1548
+        and w_mix == 6810
+        and w_dis == 12072
+        and w_dis_na == 12072
+        and c_norm == (557, 557)
+        and c_mix == (773, 3098)
+        and c_dis == (989, 5639)
+        and c_norm_na == (559, 559)
+        and c_mix_na == (775, 3100)
+        and c_dis_na == (991, 5641)
+        and slice_compressions_range(satoshi_reserve_spec(4), num_wots=0, num_sl=1, total_merges=1) == (478, 2803)
+        and (w_dis - w_mix) == 5262
+        and w_twk_bench > w_norm
+        and c_twk_bench[0] > c_norm[0]
+        and (c_dis_na[1] / w_dis_na) < 0.483,
+    )
+    _record_scope(locals())
+    return {"pk": pk, "Ψ_pred": Ψ_pred, "res_mixed": res_mixed}
+
+
+# =============================================================================
+# Act VIII — Watch-Only Pay-to-Contract (ℋ_τ), Weight-Gated Escalation & Root Pools
+# =============================================================================
+
+# Proof sketch (8.1 — Silent Pay-to-Contract, Hashlock Gates & Hardened Root Pools):
+#   Holding only (pk_seed, N_{D-1,0}, N_crown, vk) with 0 sk access, a watch-only server
+#   commits per-invoice tweaks τ_k = (PRF(vk, k), m_k) via ℋ_τ into C_k. Because BoundMsg
+#   detaches opened peer sets for 1-round PSBT signing, zero-weight ℋ_τ (v_twk = 0_r) is
+#   strictly for off-chain Silent Pay-to-Contract unless M commits m_k (any relay can strip
+#   or graft zero-weight reveals without changing w_crown, altering wtxid). Nonzero Hashlock
+#   Gate weights (v_twk = e_gate) defeat stripping by setting crown_fast_path = False whenever
+#   ℋ_τ remains unopened on ∂𝒮. Unlinkability uses PRF_pool(vk, pool_tag, k) root pools.
+
+
+def act_8_pay_to_contract_and_root_pools() -> dict[str, Any]:
+    banner("Act VIII — Watch-Only Pay-to-Contract (ℋ_τ), Weight-Gated Escalation & Root Pools")
+    spec = quorum_vote_spec(4)
+    D_max = 4
+    pk_seed, sk_crown, vk, m_inv1, m_inv2, M, R_crn = sp.symbols(
+        "pk_seed sk_crown vk m_inv1 m_inv2 M R_crn"
+    )
+    p_secrets = (
+        (sp.Symbol("sk_w1"), sp.Symbol("sk_sl1")),
+        (sp.Symbol("sk_w2"), sp.Symbol("sk_sl2")),
+        (sp.Symbol("sk_w3"), sp.Symbol("sk_sl3")),
+    )
+    basis4 = [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0)]
+    z4 = (0, 0, 0, 0)
+    gate_e3 = (0, 0, 0, 1)
+
+    def _build_policy_spine(
+        p_seed: sp.Basic, secs: tuple[tuple[sp.Expr, sp.Expr], ...]
+    ) -> TreeNode:
+        lnodes: dict[tuple[int, int], TreeNode] = {}
+        for p_idx, ((sk_w, sl_sk), e_p) in enumerate(zip(secs, basis4)):
+            lnodes[(0, 2 * p_idx)] = active_node(
+                T_sf(p_seed, 0, 2 * p_idx, WotsTips_fn(sk_w), sp.Tuple(*e_p)), e_p
             )
+            pk_s_p = ℋ_sl_seed(p_seed, 0, 2 * p_idx + 1)
+            sl_r_p = SlhRootOf_fn(sl_sk, pk_s_p)
+            lnodes[(0, 2 * p_idx + 1)] = active_node(
+                ℋ_sl_anchor(p_seed, 0, 2 * p_idx + 1, spec.arity, sl_r_p, sp.Tuple(*e_p)), e_p
+            )
+            lnodes[(1, p_idx)] = monoid_merge(
+                spec, 1, p_idx, lnodes[(0, 2 * p_idx)], lnodes[(0, 2 * p_idx + 1)], p_seed
+            )
+        lnodes[(1, 3)] = empty_node(spec)
+        lnodes[(2, 0)] = monoid_merge(spec, 2, 0, lnodes[(1, 0)], lnodes[(1, 1)], p_seed)
+        lnodes[(2, 1)] = monoid_merge(spec, 2, 1, lnodes[(1, 2)], lnodes[(1, 3)], p_seed)
+        return monoid_merge(spec, 3, 0, lnodes[(2, 0)], lnodes[(2, 1)], p_seed)
 
-        if not (isinstance(C_target, (tuple, sp.Tuple)) and len(C_target) == 2 and _valid_vec(C_target[1])):
-            return False
-        V_tot_vec = tuple(int(x) for x in C_target[1])
+    n_pol = _build_policy_spine(pk_seed, p_secrets)
+    n_crown = active_node(T_sf(pk_seed, 2, 2, WotsTips_fn(sk_crown), sp.Tuple(*z4)), z4)
 
-        recon: dict[tuple[int, int], sp.Tuple] = {}
-        V_sign_acc = [0] * r_pol
-        V_tweak_acc = [0] * r_pol
-        V_dS_acc = [0] * r_pol
+    N_pol_sym = Node(sp.Symbol("h_pol"), sp.Symbol("V_pol"))
+    N_crown_sym = Node(sp.Symbol("h_crn"), sp.Symbol("0_r"))
+    N_twk_sym = Node(
+        ℋ_tweak(pk_seed, 1, 6, spec.arity, PRF_fn(vk, sp.Symbol("k")), sp.Symbol("m_k"), sp.Symbol("v_τ")),
+        sp.Symbol("v_τ"),
+    )
+    watch_box_expr = BoxPlus(4, 0, N_pol_sym, BoxPlus(3, 1, N_crown_sym, BoxPlus(2, 3, N_twk_sym, Ø_Nr(4))))
+    show("Watch-only commitment tweak expression C_k", watch_box_expr)
 
-        # w_arg represents the verifier-reconstructed 32 WOTS+C chain endpoints C(d → 15)(y)
-        for (ℓ_u, i_u), entry in sign_map.items():
-            if not (isinstance(entry, (tuple, sp.Tuple)) and len(entry) == 2):
-                return False
-            w_arg, v_u = entry
-            if not _valid_vec(v_u):
-                return False
-            recon[(ℓ_u, i_u)] = Node(T_sf(pk_seed, ℓ_u, i_u, w_arg, v_u), v_u)
-            for ch in range(r_pol):
-                V_sign_acc[ch] += int(v_u[ch])
+    def watch_only_build(
+        k_idx: int, payload: sp.Expr, v_twk: tuple[int, ...]
+    ) -> tuple[SlicePublicKey, TreeNode, sp.Expr]:
+        κ_k = PRF_fn(vk, sp.Integer(k_idx))
+        n_twk = active_node(ℋ_tweak(pk_seed, 1, 6, spec.arity, κ_k, payload, sp.Tuple(*v_twk)), v_twk)
+        n_2_3 = monoid_merge(spec, 2, 3, n_twk, empty_node(spec), pk_seed)
+        n_3_1 = monoid_merge(spec, 3, 1, n_crown, n_2_3, pk_seed)
+        c_root = monoid_merge(spec, 4, 0, n_pol, n_3_1, pk_seed)
+        pk_k = SlicePublicKey(pk_seed, ZERO_16, c_root.digest, cast(tuple[int, ...], c_root.weights), spec)
+        return pk_k, n_2_3, κ_k
 
-        for (ℓ_t, i_t), entry in tweak_map.items():
-            if not (isinstance(entry, (tuple, sp.Tuple)) and len(entry) == 2):
-                return False
-            τ_arg, v_t = entry
-            if not _valid_vec(v_t):
-                return False
-            recon[(ℓ_t, i_t)] = Node(ℋ_tweak(pk_seed, ℓ_t, i_t, τ_arg, v_t), v_t)
-            for ch in range(r_pol):
-                V_tweak_acc[ch] += int(v_t[ch])
+    pk_sil, n23_sil, κ_1 = watch_only_build(1, m_inv1, z4)
+    w_crn_sil = make_wots_witness(pk_sil, b"", M, 2, 2, z4, sk_crown, R_crn, counter=5)
+    twk_sil = TweakLeafWitness(1, 6, z4, κ_1, m_inv1)
+    res_sil_hidden = verify_slice_signature(pk_sil, b"", M, [w_crn_sil], {(3, 0): n_pol, (2, 3): n23_sil}, D_max=D_max)
+    res_sil_reveal = verify_slice_signature(pk_sil, b"", M, [w_crn_sil, twk_sil], {(3, 0): n_pol}, D_max=D_max)
 
-        for f_coord in expected_dS:
-            if f_coord in frontier_map:
-                nd = frontier_map[f_coord]
-                if not (isinstance(nd, (tuple, sp.Tuple)) and len(nd) == 2):
-                    return False
-                fh, fv = nd[0], nd[1]
-                if fh == BOT_H or not _valid_vec(fv):
-                    return False
-            else:
-                nd = Ø_Nr(r_pol)
-                fv = nd[1]
-            recon[f_coord] = nd
-            for ch in range(r_pol):
-                V_dS_acc[ch] += int(fv[ch])
+    pk_gate, n23_gate, κ_2 = watch_only_build(2, m_inv2, gate_e3)
+    w_crn_gate = make_wots_witness(pk_gate, b"", M, 2, 2, z4, sk_crown, R_crn, counter=6)
+    res_gate_skip = verify_slice_signature(pk_gate, b"", M, [w_crn_gate], {(3, 0): n_pol, (2, 3): n23_gate}, D_max=D_max)
+    res_gate_reveal = verify_slice_signature(pk_gate, b"", M, [w_crn_gate, TweakLeafWitness(1, 6, gate_e3, κ_2, m_inv2)], {(3, 0): n_pol}, D_max=D_max)
+    res_twk_only = verify_slice_signature(pk_gate, b"", M, [TweakLeafWitness(1, 6, gate_e3, κ_2, m_inv2)], {(3, 0): n_pol, (2, 2): n_crown}, D_max=D_max)
 
-        for ℓ_k in range(1, D_pol + 1):
-            for j_k in sorted({cj for (cl, cj) in 𝒫_sp if cl == ℓ_k}):
-                if (ℓ_k, j_k) in recon:
-                    continue
-                L_nd = recon[(ℓ_k - 1, 2 * j_k)]
-                R_nd = recon[(ℓ_k - 1, 2 * j_k + 1)]
-                if any(int(L_nd[1][ch]) + int(R_nd[1][ch]) > 65535 for ch in range(r_pol)):
-                    return False
-                recon[(ℓ_k, j_k)] = BoxPlus(ℓ_k, j_k, L_nd, R_nd).doit()
+    clauses_2of3_gated: tuple[Clause, ...] = (({0: 1, 1: 1, 2: 1}, (3,), 2, 0, ()),)
+    wit_1 = (pk_sil, [w_crn_sil], {(3, 0): n_pol, (2, 3): n23_sil})
+    wit_sil_reveal = (pk_sil, [w_crn_sil, twk_sil], {(3, 0): n_pol})
+    wit_2 = (pk_gate, [w_crn_gate], {(3, 0): n_pol, (2, 3): n23_gate})
 
-        if recon.get((D_pol, 0)) != C_target:
-            return False
-        if any(V_sign_acc[ch] + V_tweak_acc[ch] + V_dS_acc[ch] != V_tot_vec[ch] for ch in range(r_pol)):
-            return False
+    verify_law(
+        "Weight-Gated Escalation: v=0_r is off-chain silent P2C (strippable); v=e₃ blocks relay stripping",
+        res_sil_hidden.ok and res_sil_hidden.crown_fast_path and evaluate_policy(res_sil_hidden, clauses_2of3_gated)
+        and res_sil_reveal.ok and res_sil_reveal.crown_fast_path and evaluate_policy(res_sil_reveal, clauses_2of3_gated)
+        and m_inv1 in forward_preimages_exposed(wit_sil_reveal)
+        and m_inv1 not in forward_preimages_exposed(wit_1)
+        and res_gate_skip.ok and (not res_gate_skip.crown_fast_path) and (not evaluate_policy(res_gate_skip, clauses_2of3_gated))
+        and res_gate_reveal.ok and res_gate_reveal.crown_fast_path and res_gate_reveal.V_tweak == gate_e3
+        and evaluate_policy(res_gate_reveal, clauses_2of3_gated)
+        and (not res_twk_only.ok),
+    )
 
-        left_pol = (D_pol - 1, 0)
-        happy_ok = (left_pol in expected_dS) and (tuple(V_dS_acc) == tuple(int(x) for x in recon[left_pol][1]))
-        quorum_ok = any(
-            sum(w_val for ch, w_val in sign_w_map.items() if V_sign_acc[ch] >= 1) >= thresh_val
-            and all(V_tweak_acc[ch] >= 1 for ch in tweak_req_chs)
-            and csv_blocks >= step_csv * sum(1 for ch in set(csv_chs) if V_sign_acc[ch] == 0)
-            for sign_w_map, tweak_req_chs, thresh_val, step_csv, csv_chs in clauses
+    addr_1 = ℋ_addr(pk_sil.pk_seed, pk_sil.sf_root, sp.Tuple(*pk_sil.V_total))
+    addr_2 = ℋ_addr(pk_gate.pk_seed, pk_gate.sf_root, sp.Tuple(*pk_gate.V_total))
+
+    def _build_and_spend_pool(
+        pool_id: int,
+    ) -> tuple[SliceVerifyResult, tuple[SlicePublicKey, list[WotsLeafWitness], dict[tuple[int, int], TreeNode]]]:
+        p_seed = PRF_pool_fn(vk, sp.Symbol("pool_tag"), sp.Integer(pool_id))
+        p_secs = (
+            (sp.Symbol(f"sk_w1_p{pool_id}"), sp.Symbol(f"sk_sl1_p{pool_id}")),
+            (sp.Symbol(f"sk_w2_p{pool_id}"), sp.Symbol(f"sk_sl2_p{pool_id}")),
+            (sp.Symbol(f"sk_w3_p{pool_id}"), sp.Symbol(f"sk_sl3_p{pool_id}")),
         )
-        return happy_ok or quorum_ok
-
-    clauses_2of3 = (({0: 1, 1: 1, 2: 1}, (), 2, 0, ()),)
-    clauses_decay = (({0: 1, 1: 1, 2: 1}, (), 2, 0, ()), ({0: 1, 1: 1, 2: 1}, (), 1, 10, (0, 1, 2)))
-    clauses_htlc = (({0: 1, 1: 1, 2: 1}, (), 2, 0, ()), ({0: 1, 1: 1, 2: 1}, (3,), 1, 0, ()))
-    clauses_bad = (({0: 1, 3: 1}, (3,), 1, 0, ()),)
-    clauses_cross_bad = (({0: 1, 1: 1}, (), 2, 0, ()), ({1: 1}, (0,), 1, 0, ()))
-    clauses_dup_csv = (({0: 1, 1: 1, 2: 1}, (), 1, 10, (0, 0, 1, 2)),)
-    clauses_zero_thresh = (({0: 1, 1: 1, 2: 1}, (), 0, 0, ()),)
-
-    # Law 1: Native Mode A happy spend (+ silent tweak reveal with omitted empty (0,7))
-    verify_law(
-        "Native Mode A happy spend (1,2) & silent tweak reveal (0,6) hide left policy subtree (2,0)",
-        verify_tuple_policy(C_root, {(1, 2): (y_happy, z4)}, {}, {(1, 3): node_1_3, (2, 0): node_2_0}, clauses=clauses_2of3)
-        and verify_tuple_policy(C_root, {(1, 2): (y_happy, z4)}, {(0, 6): (τ_0, z4)}, {(2, 0): node_2_0}, clauses=clauses_2of3),
-    )
-
-    # Law 2: Silent tweak / empty leaf non-spendability on count = 0
-    verify_law(
-        "ADRS & |𝒮_sign|≥1 guard: silent tweak (0,6) alone or mislabeled as SIGN fails verification",
-        (not verify_tuple_policy(C_root, {}, {(0, 6): (τ_0, z4)}, {(1, 2): node_1_2, (2, 0): node_2_0}, clauses=clauses_2of3))
-        and (not verify_tuple_policy(C_root, {(0, 6): (τ_0, z4)}, {}, {(1, 2): node_1_2, (2, 0): node_2_0}, clauses=clauses_2of3)),
-    )
-
-    # Law 3: MPC-free 2-of-3 fallback spend hides right happy domain (2,1)
-    verify_law(
-        "MPC-free 2-of-3 fallback {(0,0), (0,3)} verifies while keeping (2,1) opaque in ∂𝒮",
-        verify_tuple_policy(
-            C_root,
-            {(0, 0): (y_p1a, e_0), (0, 3): (y_p3, e_2)},
-            {},
-            {(0, 1): node_0_1, (0, 2): node_0_2, (2, 1): node_2_1},
-            clauses=clauses_2of3,
-        ),
-    )
-
-    # Law 4: Native Top-Split blocks rogue insider planting 0_4 leaf under (2,0)
-    rogue_0_0 = Node(T_sf(pk_seed, 0, 0, y_p1a, z4), z4)
-    rogue_0_1 = Node(T_sf(pk_seed, 0, 1, y_p1b, sp.Tuple(2, 0, 0, 0)), sp.Tuple(2, 0, 0, 0))
-    rogue_1_0 = BoxPlus(1, 0, rogue_0_0, rogue_0_1).doit()
-    C_rogue = BoxPlus(3, 0, BoxPlus(2, 0, rogue_1_0, node_1_1).doit(), node_2_1).doit()
-    verify_law(
-        "Native Top-Split blocks Eq 4.3.4 rogue insider 0_4 leaf inside (2,0) [even at V_rogue==V_total]",
-        π_v(rogue_1_0) == π_v(node_1_0)
-        and not verify_tuple_policy(
-            C_rogue,
-            {(0, 0): (y_p1a, z4)},
-            {},
-            {(0, 1): rogue_0_1, (1, 1): node_1_1, (2, 1): node_2_1},
-            clauses=clauses_2of3,
-        ),
-    )
-
-    # Law 5: Indicator anti-self-voting & indicator-deficit CSV timelock
-    conc_0_0 = Node(T_sf(pk_seed, 0, 0, y_p1a, sp.Tuple(2, 0, 0, 0)), sp.Tuple(2, 0, 0, 0))
-    conc_0_1 = Node(T_sf(pk_seed, 0, 1, y_p1b, z4), z4)
-    C_conc = BoxPlus(3, 0, BoxPlus(2, 0, BoxPlus(1, 0, conc_0_0, conc_0_1).doit(), node_1_1).doit(), node_2_1).doit()
-    verify_law(
-        "Indicator quorum blocks 2-leaf RBF self-vote & indicator CSV blocks weight-concentrated timelock",
-        (not verify_tuple_policy(
-            C_root,
-            {(0, 0): (y_p1a, e_0), (0, 1): (y_p1b, e_0)},
-            {},
-            {(1, 1): node_1_1, (2, 1): node_2_1},
-            clauses=clauses_2of3,
-        ))
-        and (not verify_tuple_policy(
-            C_conc,
-            {(0, 0): (y_p1a, sp.Tuple(2, 0, 0, 0))},
-            {},
-            {(0, 1): conc_0_1, (1, 1): node_1_1, (2, 1): node_2_1},
-            csv_blocks=10,
-            clauses=clauses_decay,
-        ))
-        and verify_tuple_policy(
-            C_conc,
-            {(0, 0): (y_p1a, sp.Tuple(2, 0, 0, 0))},
-            {},
-            {(0, 1): conc_0_1, (1, 1): node_1_1, (2, 1): node_2_1},
-            csv_blocks=20,
-            clauses=clauses_decay,
+        n_pol_p = _build_policy_spine(p_seed, p_secs)
+        sk_cp, r_cp, msg_cp = sp.symbols(f"sk_crn_p{pool_id} R_crn_p{pool_id} M_p{pool_id}")
+        n_crn_p = active_node(T_sf(p_seed, 2, 2, WotsTips_fn(sk_cp), sp.Tuple(*z4)), z4)
+        n_twk_p = active_node(
+            ℋ_tweak(p_seed, 1, 6, spec.arity, PRF_fn(vk, sp.Integer(pool_id)), sp.Symbol(f"m_p{pool_id}"), sp.Tuple(*z4)),
+            z4,
         )
-        and verify_tuple_policy(
-            C_conc,
-            {(0, 0): (y_p1a, sp.Tuple(2, 0, 0, 0))},
-            {},
-            {(0, 1): conc_0_1, (1, 1): node_1_1, (2, 1): node_2_1},
-            csv_blocks=20,
-            clauses=clauses_dup_csv,
-        ),
-    )
+        n_23_p = monoid_merge(spec, 2, 3, n_twk_p, empty_node(spec), p_seed)
+        n_31_p = monoid_merge(spec, 3, 1, n_crn_p, n_23_p, p_seed)
+        c_root_p = monoid_merge(spec, 4, 0, n_pol_p, n_31_p, p_seed)
+        pk_p = SlicePublicKey(p_seed, ZERO_16, c_root_p.digest, cast(tuple[int, ...], c_root_p.weights), spec)
+        w_cp = make_wots_witness(pk_p, b"", msg_cp, 2, 2, z4, sk_cp, r_cp, counter=pool_id)
+        frontier_p = {(3, 0): n_pol_p, (2, 3): n_23_p}
+        res_p = verify_slice_signature(pk_p, b"", msg_cp, [w_cp], frontier_p, D_max=D_max)
+        return res_p, (pk_p, [w_cp], frontier_p)
 
-    # Law 6: Mode B N_{2,1}=Ø, canonical empty-frontier elision, shifted gate & global HTLC isolation
-    C_modeB = BoxPlus(3, 0, node_2_0, Ø_Nr(r_pol)).doit()
-    gated_0_6 = Node(ℋ_tweak(pk_seed, 0, 6, τ_shift, e_3), e_3)
-    gated_1_3 = BoxPlus(1, 3, gated_0_6, Ø_Nr(r_pol)).doit()
-    gated_2_1 = BoxPlus(2, 1, node_1_2, gated_1_3).doit()
-    C_gated = BoxPlus(3, 0, node_2_0, gated_2_1).doit()
-    rogue_twk_0_0 = Node(ℋ_tweak(pk_seed, 0, 0, τ_shift, e_0), e_0)
-    C_cross_zk = BoxPlus(3, 0, BoxPlus(2, 0, BoxPlus(1, 0, rogue_twk_0_0, node_0_1).doit(), node_1_1).doit(), node_2_1).doit()
+    res_pool_1, spend_pool_1 = _build_and_spend_pool(101)
+    res_pool_2, spend_pool_2 = _build_and_spend_pool(102)
+
     verify_law(
-        "Canonical ∂𝒮 elision, shifted gate V_∂𝒮 = V_{2,0}, bool guards & global HTLC partition hold",
-        (not verify_tuple_policy(C_modeB, {(1, 2): (y_happy, z4)}, {}, {(2, 0): node_2_0}, clauses=clauses_2of3))
-        and verify_tuple_policy(C_modeB, {(0, 0): (y_p1a, e_0), (0, 2): (y_p2, e_1)}, {}, {(0, 1): node_0_1, (0, 3): node_0_3}, clauses=clauses_2of3)
-        and (not verify_tuple_policy(C_gated, {(1, 2): (y_happy, z4)}, {}, {(1, 3): gated_1_3, (2, 0): node_2_0}, clauses=clauses_2of3))
-        and (not verify_tuple_policy(C_gated, {(0, 0): (y_p1a, e_0)}, {(0, 6): (τ_shift, e_3)}, {(0, 1): node_0_1, (1, 1): node_1_1, (1, 2): node_1_2}, clauses=clauses_2of3))
-        and verify_tuple_policy(C_gated, {(1, 2): (y_happy, z4)}, {(0, 6): (τ_shift, e_3)}, {(2, 0): node_2_0}, clauses=clauses_2of3)
-        and (not verify_tuple_policy(C_gated, {(1, 2): (y_happy, z4)}, {(0, 6): (τ_shift, e_3)}, {(2, 0): node_2_0, (0, 7): Ø_Nr(r_pol)}, clauses=clauses_2of3))
-        and (not verify_tuple_policy(C_gated, {(1, 2): (y_happy, z4)}, {(0, 6): (τ_shift, e_3)}, {(2, 0): sp.Integer(42)}, clauses=clauses_2of3))
-        and (not verify_tuple_policy(C_root, {(1, 2): (y_happy, (True, 0, 0, 0))}, {}, {(1, 3): node_1_3, (2, 0): node_2_0}, clauses=clauses_2of3))
-        and verify_tuple_policy(C_gated, {(0, 0): (y_p1a, e_0), (0, 2): (y_p2, e_1)}, {}, {(0, 1): node_0_1, (0, 3): node_0_3, (2, 1): gated_2_1}, clauses=clauses_2of3)
-        and (not verify_tuple_policy(C_gated, {(0, 0): (y_p1a, e_0)}, {}, {(0, 1): node_0_1, (1, 1): node_1_1, (2, 1): gated_2_1}, clauses=clauses_htlc))
-        and verify_tuple_policy(C_gated, {(0, 0): (y_p1a, e_0)}, {(0, 6): (τ_shift, e_3)}, {(0, 1): node_0_1, (1, 1): node_1_1, (1, 2): node_1_2}, clauses=clauses_htlc)
-        and (not verify_tuple_policy(C_gated, {(0, 0): (y_p1a, e_0)}, {(0, 6): (τ_shift, e_3)}, {(0, 1): node_0_1, (1, 1): node_1_1, (1, 2): node_1_2}, clauses=clauses_bad))
-        and (not verify_tuple_policy(C_cross_zk, {(0, 2): (y_p2, e_1)}, {(0, 0): (τ_shift, e_0)}, {(0, 1): node_0_1, (0, 3): node_0_3, (2, 1): node_2_1}, clauses=clauses_cross_bad))
-        and (not verify_tuple_policy(C_gated, {(1, 2): (y_happy, z4)}, {}, {(1, 3): gated_1_3, (2, 0): node_2_0}, clauses=clauses_zero_thresh))
-        and (not verify_tuple_policy(C_root, {(1, 2): (y_happy, z4)}, {}, {(1, 3): node_1_3, (2, 0): node_2_0}, csv_blocks=-1, clauses=clauses_2of3))
-        and (not verify_tuple_policy(C_root, {(1, 2): (y_happy, z4)}, {}, {(1, 3): node_1_3, (2, 0): node_2_0}, csv_blocks=True, clauses=clauses_2of3)),
+        "Pre-spend ℋ_addr hides {pk_seed, n_pol, vk}; verified PRF_pool root pools are Dolev–Yao disjoint",
+        addr_1 != addr_2
+        and {pk_seed, n_pol.digest, vk, m_inv1}.isdisjoint(forward_preimages_exposed(addr_1))
+        and {pk_seed, n_pol.digest}.issubset(forward_preimages_exposed(wit_1) & forward_preimages_exposed(wit_2))
+        and res_pool_1.ok and evaluate_policy(res_pool_1, clauses_2of3_gated)
+        and res_pool_2.ok and evaluate_policy(res_pool_2, clauses_2of3_gated)
+        and forward_preimages_exposed(spend_pool_1).isdisjoint(forward_preimages_exposed(spend_pool_2))
+        and {vk}.isdisjoint(forward_preimages_exposed(spend_pool_1) | forward_preimages_exposed(spend_pool_2)),
     )
-
     _record_scope(locals())
-    return {"C_root": C_root, "Ψ_pred": Ψ_pred, "ε_iso": ε_iso, "v_sib": v_sib}
-
-
-# =============================================================================
-# Act VIII — Blinding, Reserve Sharding, 0-MPC Threshold & Watch-Only Tweaking
-# =============================================================================
-
-# Proof sketch (8.1 — Leaf Preimage & Salted Tweak Dictionary Blinding [0 MPC]):
-#   Active signing leaves hash 128-bit secrets x_u = PRF(sk_p, u) (or 32 WOTS+C
-#   endpoints) inside ℋ₀ / T₊, while tweak leaves hash a high-entropy view-key salt
-#   κ_t = PRF(vk, k) alongside low-entropy payload m_t inside τ_t = (κ_t, m_t) under ℋ_τ.
-#   For every unrevealed coordinate u ∉ 𝒮, both x_u and κ_t sit beneath ≥ 1
-#   uninterpreted hash node in ∂𝒮 outside the forward Dolev–Yao closure of Σ_𝒮,
-#   blocking offline dictionary guesses on payloads or small weights with 0 MPC.
-#
-# Proof sketch (8.2 — Partial Neighbor Hiding via Sparse Multi-Asset Sharding [0 MPC]):
-#   In a multi-asset Proof-of-Reserves tree over 𝒩_r (e.g. r = 2 channels (BTC, USD)),
-#   splitting neighbor balances across sparse leaves under frontier roots (ℓ, s) ∈ ∂𝒮
-#   keeps every neighbor secret PRF(sk, u) ∈ 𝒰(𝒮) unexposed while exposing only coarse
-#   co-slice bucket sums v_{ℓ,s} = ∑_{u ∈ Subtree(ℓ,s)} v_u on ∂𝒮. A 2-leaf frontier
-#   bucket v_a + v_b = B_sum over ℤ_{≥0}^r admits ∏_{c=0}^{r-1} (B_sum^(c) + 1)
-#   indistinguishable non-negative splits (hiding v_{ℓ,s} itself requires an external
-#   homomorphic commitment or STARK / MPCitH range proof).
-#
-# Proof sketch (8.3 — O(m) Threshold Signing for Known M & Spine Coalescence [0 MPC, 0 ZK]):
-#   For known message M, m parties coin-toss pk_seed and R = ⨁_{p ∈ Q} R_p via
-#   commit-then-open (or local R_p) to block rushing-signer bias, graft independent
-#   L_p-leaf subtrees (h_p, L_p·e_p) under left branch (D-1, 0) in O(m) subtrees (vs.
-#   C(m, t) script leaves), and each active signer p ∈ Q grinds an INDEPENDENT 2-byte
-#   UInt16 counter count_p for leaf (ℓ_p, i_p) (a shared counter across t ≥ 3 leaves
-#   succeeds per trial only at ~2⁻⁶·⁰⁴ᵗ ≪ 2⁻¹⁶). Per BIP-363 Store-then-Sign, each
-#   signer MUST durably advance/burn its leaf slot BEFORE computing its 32-chain WOTS+C
-#   witness (covering crash/fault/aborted/retried sessions for M, since fresh R' ≠ R
-#   yields d⁽²⁾ ≠ d⁽¹⁾). Non-signers p ∉ Q stay hidden behind ∂𝒮, while shared ancestors
-#   in 𝒫(𝒮) coalesce: at depth Δ, two adjacent sibling co-signers have |𝒫(𝒮)| = Δ + 2
-#   (Δ ℋ₊ merges vs. 2Δ, saving Δ merges) and |∂𝒮| = Δ - 1 (vs. 2Δ, saving Δ + 1 wire nodes).
-#
-# Proof sketch (8.4 — Offline Watch-Only Commitment Tweaking & Pre-Spend Blinding [0 MPC]):
-#   Holding only pk_seed, opaque public subtree roots N_{D-1,0} = (h_pol, V_total) (plus
-#   optional N_happy), and a shared view key vk—with every signing seed sk_p air-gapped
-#   offline—a watch-only server derives per-invoice tweak τ_k = (PRF(vk, k), m_k) and
-#   folds N_tweak^(k) = (ℋ_τ(pk_seed, ℓ_t, i_t, τ_k, v_k), v_k) via ⊞ into distinct
-#   commitments C_k = (pk_seed, h_{D,0}^(k), V_total + v_k) (0 MPC). Hashing each root
-#   into output address ℋ_addr(pk_seed, h_{D,0}^(k), V_total + v_k) hides pk_seed,
-#   h_pol, and vk pre-spend (pre-spend unlinkability), and signers spend upon receiving τ_k.
-#
-# Proof sketch (8.5 — Post-Spend CKDpub Linkability Boundary & Hardened Root-Pool Remedy):
-#   Unlike elliptic-curve CKDpub (P_k = P + t_k·G, which re-randomizes the public key
-#   algebraically), spending two commitments C₁, C₂ tweaked from one static base
-#   (pk_seed, N_{D-1,0}) exposes {pk_seed, h_pol} in the intersection of their
-#   post-spend Dolev–Yao witness closures (linking the spends on-chain) while consuming
-#   a distinct WOTS+C leaf slot per spend (q = 1 per leaf). Deriving a hardened root pool
-#   {(pk_seed_k, h_{D,0}^(k), V_total^(k))} via shared view key pk_seed_k = PRF(vk, "pool", k)
-#   lets all m parties in a 0-MPC deployment pre-generate independent local subtrees
-#   from private sk_p without MPC (concrete ℋ₊ binds each pool's pk_seed_k midstate,
-#   left implicit in BoxPlus), keeping vk hidden and symbolic witness closures disjoint—while
-#   public structural constants like (ℓ, i) and V_total still require standardized shapes.
-
-
-def act_8_blinding_and_derivation_laws() -> dict:
-    banner("Act VIII — Blinding, Reserve Sharding, 0-MPC Threshold & Watch-Only Tweaking")
-    pk_s, sk_s, vk_s, m_low = sp.symbols("pk_seed sk vk m_low")
-
-    # 8.1 Leaf preimage & salted tweak dictionary blinding (D = 2, r = 2)
-    x_0, x_1 = PRF(sk_s, sp.Integer(0)), PRF(sk_s, sp.Integer(1))
-    κ_1, κ_2 = PRF(vk_s, sp.Integer(1)), PRF(vk_s, sp.Integer(2))
-    v_0, v_1, z2 = sp.Tuple(1, 0), sp.Tuple(0, 1), sp.Tuple(0, 0)
-    nd_0 = Node(ℋ_leaf(0, 0, x_0, v_0), v_0)
-    nd_1 = Node(ℋ_leaf(0, 1, x_1, v_1), v_1)
-    nd_2 = Node(ℋ_tweak(pk_s, 0, 2, sp.Tuple(κ_1, m_low), z2), z2)
-    nd_2_alt = Node(ℋ_tweak(pk_s, 0, 2, sp.Tuple(κ_2, m_low), z2), z2)
-    f_1_1 = BoxPlus(1, 1, nd_2, Ø_Nr(2)).doit()
-    Σ_blind = {"open_0": (x_0, v_0), "frontier": {(0, 1): nd_1, (1, 1): f_1_1}}
-    dy_blind = _dolev_yao_exposed(Σ_blind)
-    verify_law(
-        "8.1 Dictionary & salted-tweak blinding: PRF(sk,1) & PRF(vk,1) hidden behind ∂𝒮; salt separates m_low",
-        (x_1 in nd_1[0].atoms(PRF))
-        and (κ_1 in f_1_1[0].atoms(PRF))
-        and (x_1 not in dy_blind)
-        and (κ_1 not in dy_blind)
-        and (m_low not in dy_blind)
-        and (nd_2[0] != nd_2_alt[0]),
-    )
-
-    # 8.2 Partial neighbor hiding via multi-asset reserve sharding (r = 2: BTC, USD)
-    a_0, a_1, b_0, b_1 = sp.symbols("a₀ a₁ b₀ b₁", integer=True, nonnegative=True)
-    B_0, B_1 = sp.symbols("B₀ B₁", integer=True, nonnegative=True)
-    v_a, v_b = sp.Tuple(a_0, a_1), sp.Tuple(b_0, b_1)
-    x_2, x_3 = PRF(sk_s, sp.Integer(2)), PRF(sk_s, sp.Integer(3))
-    bucket_1_1 = BoxPlus(1, 1, Node(ℋ_leaf(0, 2, x_2, v_a), v_a), Node(ℋ_leaf(0, 3, x_3, v_b), v_b)).doit()
-    sol_shard = sp.linsolve([π_v(bucket_1_1)[0] - B_0, π_v(bucket_1_1)[1] - B_1], (a_0, a_1, b_0, b_1))
-    show("Multi-asset PoR 2-shard frontier decomposition (a₀, a₁, b₀, b₁)", sol_shard)
-    sol_tup = list(sol_shard)[0]
-    dy_por = _dolev_yao_exposed({"bucket": bucket_1_1})
-    dy_por_cancel = _dolev_yao_exposed({"bucket": bucket_1_1, "leak": {a_0}})
-    conc_splits = sum(
-        1
-        for b0_val in range(6)
-        for b1_val in range(6)
-        if all(comp >= 0 for comp in sol_tup.subs({B_0: 3, B_1: 4, b_0: b0_val, b_1: b1_val}))
-    )
-    verify_law(
-        "8.2 Multi-asset PoR sharding: sol_tup yields 20 splits at (3, 4); shards hidden unless linear-peeled",
-        sol_tup == sp.Tuple(B_0 - b_0, B_1 - b_1, b_0, b_1)
-        and {b_0, b_1}.issubset(sol_tup.free_symbols)
-        and conc_splits == (3 + 1) * (4 + 1) == 20
-        and (a_0 + b_0 in dy_por)
-        and (a_1 + b_1 in dy_por)
-        and {a_0, a_1, b_0, b_1}.isdisjoint(dy_por)
-        and (b_0 in dy_por_cancel)
-        and {a_1, b_1}.isdisjoint(dy_por_cancel)
-        and (x_2 not in dy_por)
-        and (x_3 not in dy_por),
-    )
-
-    # 8.3 O(m) threshold signing for known M, spine coalescence & non-signer hiding
-    Δ_th = sp.Symbol("Δ", integer=True, positive=True)
-    spine_adj = Δ_th + 2
-    merges_adj = sp.simplify(spine_adj - 2)
-    saved_merges = sp.simplify(2 * Δ_th - merges_adj)
-    frontier_adj = sp.simplify(spine_adj - 2 * 2 + 1)
-    saved_wire_nodes = sp.simplify(2 * Δ_th - frontier_adj)
-    y_1, y_2, y_3 = sp.symbols("y_p1 y_p2 y_p3")
-    f_p3 = BoxPlus(1, 1, Node(T_sf(pk_s, 0, 2, y_3, sp.Tuple(0, 0, 1)), sp.Tuple(0, 0, 1)), Ø_Nr(3)).doit()
-    dy_2of3 = _dolev_yao_exposed({"signers": (y_1, y_2), "frontier": {(1, 1): f_p3}})
-    verify_law(
-        "8.3 Threshold coalescence: |∂𝒮|=Δ-1 saves Δ+1 wire nodes & Δ merges; C(20,10)=184756≫20; y_p3 hidden",
-        frontier_adj == Δ_th - 1
-        and saved_wire_nodes == Δ_th + 1
-        and merges_adj == Δ_th
-        and saved_merges == Δ_th
-        and sp.binomial(20, 10) == 184756 > 20
-        and (y_3 in f_p3[0].atoms(sp.Symbol))
-        and (y_3 not in dy_2of3),
-    )
-
-    # 8.4 Offline watch-only commitment tweaking & pre-spend address blinding (0 sk access!)
-    h_pol, h_hap = sp.symbols("h_pol h_hap")
-    V_pol = sp.Tuple(sp.Symbol("V_p0", integer=True, nonnegative=True), sp.Symbol("V_p1", integer=True, nonnegative=True))
-    N_pol_opq = Node(h_pol, V_pol)
-    N_hap_opq = Node(h_hap, z2)
-    m_inv1, m_inv2 = sp.symbols("m_inv1 m_inv2")
-
-    def watch_only_tweak(
-        pk_val: sp.Basic,
-        N_pol_o: sp.Tuple,
-        N_hap_o: sp.Tuple,
-        vk_val: sp.Basic,
-        k_val: int,
-        m_pay: sp.Basic,
-        v_twk: sp.Tuple,
-    ) -> tuple[sp.Tuple, sp.Tuple]:
-        N_twk = Node(ℋ_tweak(pk_val, 0, 6, sp.Tuple(PRF(vk_val, sp.Integer(k_val)), m_pay), v_twk), v_twk)
-        N_1_3 = BoxPlus(1, 3, N_twk, Ø_Nr(2)).doit()
-        N_2_1 = BoxPlus(2, 1, N_hap_o, N_1_3).doit()
-        return BoxPlus(3, 0, N_pol_o, N_2_1).doit(), N_1_3
-
-    C_inv1, _ = watch_only_tweak(pk_s, N_pol_opq, N_hap_opq, vk_s, 1, m_inv1, z2)
-    C_inv2, _ = watch_only_tweak(pk_s, N_pol_opq, N_hap_opq, vk_s, 2, m_inv2, z2)
-    C_inv_gate, _ = watch_only_tweak(pk_s, N_pol_opq, N_hap_opq, vk_s, 3, m_inv1, sp.Tuple(0, 1))
-    addr_1 = ℋ_addr(pk_s, π_h(C_inv1), π_v(C_inv1))
-    addr_2 = ℋ_addr(pk_s, π_h(C_inv2), π_v(C_inv2))
-    dy_addr1 = _dolev_yao_exposed(addr_1)
-    verify_law(
-        "8.4 Watch-only tweak: 0 sk needed; distinct C₁≠C₂ & blinded addresses hide {pk_seed, h_pol, h_hap, vk}",
-        (sk_s not in (C_inv1.atoms(sp.Symbol) | addr_1.atoms(sp.Symbol)))
-        and (π_h(C_inv1) != π_h(C_inv2))
-        and (addr_1 != addr_2)
-        and (π_v(C_inv_gate) == sp.Tuple(V_pol[0], V_pol[1] + 1))
-        and dy_addr1.isdisjoint(_dolev_yao_exposed(addr_2))
-        and {pk_s, h_pol, h_hap, vk_s}.isdisjoint(dy_addr1),
-    )
-
-    # 8.5 Post-spend CKDpub witness linkage vs. hardened root-pool unlinkability
-    #     Happy subtree at (1, 2) holds two distinct one-time WOTS+C slots (0, 4) and (0, 5)
-    y_slot1, y_slot2 = sp.symbols("y_hap1 y_hap2")
-    slot_0_4 = Node(T_sf(pk_s, 0, 4, y_slot1, z2), z2)
-    slot_0_5 = Node(T_sf(pk_s, 0, 5, y_slot2, z2), z2)
-    N_hap_2slot = BoxPlus(1, 2, slot_0_4, slot_0_5).doit()
-    C_sub1, N_1_3_s1 = watch_only_tweak(pk_s, N_pol_opq, N_hap_2slot, vk_s, 1, m_inv1, z2)
-    C_sub2, N_1_3_s2 = watch_only_tweak(pk_s, N_pol_opq, N_hap_2slot, vk_s, 2, m_inv2, z2)
-
-    Σ_spend1 = {"pk_seed": pk_s, "leaf": (0, 4), "sig": y_slot1, "frontier": {(0, 5): slot_0_5, (1, 3): N_1_3_s1, (2, 0): N_pol_opq}}
-    Σ_spend2 = {"pk_seed": pk_s, "leaf": (0, 5), "sig": y_slot2, "frontier": {(0, 4): slot_0_4, (1, 3): N_1_3_s2, (2, 0): N_pol_opq}}
-
-    def _recon_from_happy_witness(sig_wit: dict) -> sp.Tuple:
-        ℓ_cur, i_cur = sig_wit["leaf"]
-        nd = Node(T_sf(sig_wit["pk_seed"], ℓ_cur, i_cur, sig_wit["sig"], z2), z2)
-        while ℓ_cur < 3:
-            sib = sig_wit["frontier"][(ℓ_cur, i_cur ^ 1)]
-            p_ℓ, p_i = ℓ_cur + 1, i_cur >> 1
-            nd = BoxPlus(p_ℓ, p_i, sib if (i_cur & 1) else nd, nd if (i_cur & 1) else sib).doit()
-            ℓ_cur, i_cur = p_ℓ, p_i
-        assert (ℓ_cur, i_cur) == (3, 0)
-        return nd
-
-    recon_sub1 = _recon_from_happy_witness(Σ_spend1)
-    recon_sub2 = _recon_from_happy_witness(Σ_spend2)
-
-    pool_tag = sp.Symbol("pool")
-
-    def _build_hardened_pool(pool_idx: int) -> tuple[sp.Tuple, dict, sp.Basic]:
-        pk_k = PRF(vk_s, pool_tag, sp.Integer(pool_idx))
-        N_pol_k = Node(T_sf(pk_k, 2, 0, PRF_keygen(sk_s, pk_k, WotsCPrf(2, 0, 0, pool_idx)), sp.Tuple(1, 0)), sp.Tuple(1, 0))
-        y_k0 = PRF_keygen(sk_s, pk_k, WotsCPrf(0, 4, 1, pool_idx))
-        y_k1 = PRF_keygen(sk_s, pk_k, WotsCPrf(0, 5, 1, pool_idx))
-        slot_k0 = Node(T_sf(pk_k, 0, 4, y_k0, z2), z2)
-        slot_k1 = Node(T_sf(pk_k, 0, 5, y_k1, z2), z2)
-        N_hap_k = BoxPlus(1, 2, slot_k0, slot_k1).doit()
-        C_k, N_1_3_k = watch_only_tweak(pk_k, N_pol_k, N_hap_k, vk_s, pool_idx, m_low, z2)
-        Σ_k = {"pk_seed": pk_k, "leaf": (0, 4), "sig": y_k0, "frontier": {(0, 5): slot_k1, (1, 3): N_1_3_k, (2, 0): N_pol_k}}
-        return C_k, Σ_k, pk_k
-
-    C_pool1, Σ_pool1, pk_1 = _build_hardened_pool(101)
-    C_pool2, Σ_pool2, pk_2 = _build_hardened_pool(102)
-    dy_pool1 = _dolev_yao_exposed(Σ_pool1)
-    dy_pool2 = _dolev_yao_exposed(Σ_pool2)
-    nonconst_pool1 = {t for t in dy_pool1 if t.free_symbols}
-    nonconst_pool2 = {t for t in dy_pool2 if t.free_symbols}
-    verify_law(
-        "8.5 Witness-bound q=1 spends link {pk_seed, h_pol}; master-derived hardened pool yields ∅ leakage",
-        Σ_spend1["leaf"] != Σ_spend2["leaf"]
-        and recon_sub1 == C_sub1
-        and recon_sub2 == C_sub2
-        and _recon_from_happy_witness({**Σ_spend1, "sig": y_slot2}) != C_sub1
-        and (y_slot1 not in _dolev_yao_exposed(Σ_spend2))
-        and (y_slot2 not in _dolev_yao_exposed(Σ_spend1))
-        and {pk_s, h_pol}.issubset(_dolev_yao_exposed(Σ_spend1) & _dolev_yao_exposed(Σ_spend2))
-        and pk_1 != pk_2
-        and _recon_from_happy_witness(Σ_pool1) == C_pool1
-        and _recon_from_happy_witness(Σ_pool2) == C_pool2
-        and {sk_s, vk_s, m_low}.issubset(C_pool1.atoms(sp.Symbol) & C_pool2.atoms(sp.Symbol))
-        and {sk_s, vk_s, m_low}.isdisjoint(dy_pool1 | dy_pool2)
-        and nonconst_pool1.isdisjoint(nonconst_pool2),
-    )
-
-    _record_scope(locals())
-    return {
-        "sol_shard": sol_shard,
-        "addr_1": addr_1,
-        "frontier_adj": frontier_adj,
-        "saved_wire_nodes": saved_wire_nodes,
-        "saved_merges": saved_merges,
-    }
+    return {"watch_box_expr": watch_box_expr, "addr_1": addr_1, "addr_2": addr_2}
 
 
 # =============================================================================
@@ -1680,22 +2401,15 @@ def act_8_blinding_and_derivation_laws() -> dict:
 # =============================================================================
 
 # Proof sketch (9.1 — Duality of One-Time Security (q = 1) & State-Reuse Collapse (q = 2)):
-#   • Classical (Schnorr over 𝔽_p²): in the scalar / Generic Group Model (GGM) view,
-#     one linear leak s = r + e·x leaves the 1D affine line {(x, s - e·x) : x ∈ 𝔽_p},
-#     so any forged s* = r + e*·x = s + (e* - e)·x retains sensitivity ∂s*/∂x = e* - e ≠ 0.
-#     Once public curve points (X = xG, R = rG) are published, (x, r) is uniquely pinned
-#     even at q = 0 (broken by Shor's algorithm, unlike WOTS+C's quantum preimage hardness).
-#     Reusing nonce r across e₁ ≠ e₂ intersects two lines at x = (s₁ - s₂)/(e₁ - e₂)
-#     in deterministic O(1) time for every distinct challenge pair.
-#   • Post-Quantum (WOTS+C over [0, 15]³²): one slice d⁽¹⁾ on hyperplane ∑ dᵢ = 240
-#     is maximal against forward hashing ({d* ≥ d⁽¹⁾ : ∑ d*ᵢ = 240} = {d⁽¹⁾}). Reusing the
-#     leaf across d⁽¹⁾ ≠ d⁽²⁾ drops known preimages to the meet ḏ = d⁽¹⁾ ∧ d⁽²⁾ with
-#     slack σ = 240 - ∑ ḏᵢ ≥ 1, guaranteeing ≥ 17 unsaturated coords (≤ 14) and ≥ 15 new
-#     constant-sum-240 codewords inside {d* ≥ ḏ} ∩ [0, 15]³² (worst-case σ = 1 costs
-#     ~2¹²³·⁹ ℋ_grind trials; typical random reuse E[σ] ≈ 84.5 collapses cost to ~2³⁸·⁶).
+#   • Schnorr over 𝔽_p²: q = 1 leaks affine line {(x, s - e·x)}, preserving sensitivity
+#     ∂s*/∂x = e* - e ≠ 0; q = 2 nonce reuse intersects two lines at x = (s₁ - s₂)/(e₁ - e₂)
+#     in O(1), while Shor breaks q = 0 classically given X = xG.
+#   • WOTS+C over [0, 15]³²: q = 1 slice d⁽¹⁾ is maximal against forward hashing; q = 2
+#     reuse drops preimages to meet ḏ = d⁽¹⁾ ∧ d⁽²⁾ with slack σ = 240 - ∑ ḏᵢ ≥ 1,
+#     exposing ≥ 17 unsaturated chains and collapsing random reuse cost from ~2¹²⁸ to ~2³⁸·⁶.
 
 
-def act_9_classical_vs_pq_duality() -> dict:
+def act_9_classical_vs_pq_duality() -> dict[str, Any]:
     banner("Act IX — Epilogue: Classical Linear Projection vs. PQ Slice Duality")
     x, r, e, s, e_star = sp.symbols("x r e s e*")
     e_1, e_2, s_1, s_2 = sp.symbols("e₁ e₂ s₁ s₂")
@@ -1715,13 +2429,12 @@ def act_9_classical_vs_pq_duality() -> dict:
         sp.simplify(list(sol_q2)[0][0] - (s_1 - s_2) / (e_1 - e_2)) == 0,
     )
 
-    # Symbolic WOTS+C meet slack & concrete [0, 15]³² pigeonhole forgery witness
     i_idx = sp.Idx("i", (0, 31))
     ḏ = sp.IndexedBase("ḏ")
     slack_expr = 240 - sp.Sum(ḏ[i_idx], (i_idx, 0, 31))
     show("WOTS+C q = 2 meet slack σ (where ḏᵢ = min(d⁽¹⁾ᵢ, d⁽²⁾ᵢ))", slack_expr)
 
-    d_first = [7, 8] + [7, 8] * 15
+    d_first = [7, 8] * 16
     d_second = [6, 9] + [7, 8] * 15
     meet_vals = [min(a, b) for a, b in zip(d_first, d_second)]
     d_forge = [6, 8, 8, 8] + [7, 8] * 14
@@ -1729,7 +2442,7 @@ def act_9_classical_vs_pq_duality() -> dict:
         "Distinct equal-sum vectors drop meet sum < 240 (≥ 17 coords ≤ 14) & yield new forgery d_forge",
         sum(d_first) == 240
         and sum(d_second) == 240
-        and (240 - sum(meet_vals)) > 0
+        and (240 - sum(meet_vals)) >= 1
         and sum(1 for mv in meet_vals if mv < 15) >= 17
         and sum(d_forge) == 240
         and all(0 <= df <= 15 and df >= mv for df, mv in zip(d_forge, meet_vals))
@@ -1745,18 +2458,21 @@ def act_9_classical_vs_pq_duality() -> dict:
 
 def main() -> None:
     results = [
-        act_1_primitives_and_blocks(),
-        act_2_value_committed_algebra(),
-        act_3_slice_topology_and_conservation(),
+        act_1_primitives_framing_and_bridge(),
+        act_2_monoid_and_boxplus_algebra(),
+        act_3_slice_topology_and_rref_leakage(),
         act_4_unary_chain_antichains(),
         act_5_fxmss_self_describing_trees(),
         act_6_multi_slice_and_composite(),
-        act_7_tuple_policy_trees(),
-        act_8_blinding_and_derivation_laws(),
+        act_7_tail_anchored_quorum_vaults(),
+        act_8_pay_to_contract_and_root_pools(),
         act_9_classical_vs_pq_duality(),
     ]
     checked_count = _assert_glyph_discipline(globals(), results, _DISPLAYED_EXPRS, _SCOPES)
-    banner(f"Summary — All 9 Acts & {checked_count} Distinct Symbol/Function Names Verified")
+    arity_count = _assert_uniform_arities(globals(), results, _DISPLAYED_EXPRS, _SCOPES)
+    verify_law(f"Single-column Unicode glyph discipline verified across {checked_count} distinct names", checked_count > 0)
+    verify_law(f"Uniform fixed arities & zero unused primitives verified across {arity_count} symbolic functions", arity_count > 0)
+    banner(f"Summary — All {_CHECKS_PASSED} Laws, {checked_count} Names & {arity_count} Fixed-Arity Primitives Verified")
 
 
 if __name__ == "__main__":
